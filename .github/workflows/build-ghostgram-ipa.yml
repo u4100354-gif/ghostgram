@@ -1,0 +1,113 @@
+name: Build Ghostgram IPA (Sideload / GBox)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+          fetch-depth: 1
+
+      - name: Show environment & select Xcode
+        run: |
+          sw_vers
+          sysctl -n hw.ncpu hw.memsize
+          df -h
+          ls -d /Applications/Xcode*.app || true
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Setup Go for VLESS VPN core (optional)
+        uses: actions/setup-go@v5
+        continue-on-error: true
+        with:
+          go-version: '>=1.26.0'
+
+      - name: Build VLESS VPN core (optional)
+        continue-on-error: true
+        run: |
+          if command -v go >/dev/null 2>&1; then
+            go version
+            bash Ghostgram/Features/Vless/Core/build-core.sh
+          else
+            echo "Go not available; building without VLESS core."
+          fi
+
+      - name: Prepare sideload config, Xcode config & submodule patches
+        run: |
+          cat << 'JSON' > build-system/ghostgram-configuration.json
+          {
+            "bundle_id": "ph.telegra.Telegraph",
+            "api_id": "8",
+            "api_hash": "7245de8e747a0d6fbe11f7cc14fcc0bb",
+            "team_id": "C67CF9S4VU",
+            "app_center_id": "0",
+            "is_internal_build": "false",
+            "is_appstore_build": "false",
+            "appstore_id": "0",
+            "app_specific_url_scheme": "tg",
+            "premium_iap_product_id": "",
+            "enable_siri": false,
+            "enable_icloud": false
+          }
+          JSON
+
+          build-system/GGXcodeConfig.sh
+          GG_PATCHES_ONLY=1 build-system/GGBuild.sh
+
+      - name: Import fake codesigning certificates
+        run: |
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+
+      - name: Build Ghostgram IPA (release_arm64)
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')
+          OFFSET=$(cat build_number_offset 2>/dev/null || echo 100000)
+          BUILD_NUMBER=$((OFFSET + GITHUB_RUN_NUMBER))
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "Building Ghostgram $APP_VERSION ($BUILD_NUMBER)..."
+
+          mkdir -p build-output/ipa
+          python3 -u build-system/Make/Make.py \
+            --overrideXcodeVersion \
+            --cacheDir ~/telegram-bazel-cache \
+            build \
+            --configurationPath="build-system/ghostgram-configuration.json" \
+            --codesigningInformationPath="build-system/fake-codesigning" \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER" \
+            --outputBuildArtifactsPath="build-output/ipa"
+
+          ls -lh build-output/ipa
+          if [ -f build-output/ipa/Telegram.ipa ]; then
+            mv -f build-output/ipa/Telegram.ipa build-output/ipa/Ghostgram.ipa
+          fi
+          ls -lh build-output/ipa/Ghostgram.ipa
+
+      - name: Upload Ghostgram.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghostgram-${{ env.APP_VERSION }}-${{ env.BUILD_NUMBER }}
+          path: build-output/ipa/Ghostgram.ipa
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ghostgram-${APP_VERSION}-b${BUILD_NUMBER}"
+          gh release create "$TAG" build-output/ipa/Ghostgram.ipa \
+            --title "Ghostgram ${APP_VERSION} (${BUILD_NUMBER})" \
+            --notes "Sideload IPA build of Ghostgram ${APP_VERSION} (build ${BUILD_NUMBER}) for GBox / TrollStore / AltStore / SideStore."
