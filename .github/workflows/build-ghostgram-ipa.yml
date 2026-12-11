@@ -32,6 +32,7 @@ jobs:
         continue-on-error: true
         with:
           go-version: '>=1.26.0'
+          cache: false
 
       - name: Build VLESS VPN core (optional)
         continue-on-error: true
@@ -64,6 +65,20 @@ jobs:
 
           build-system/GGXcodeConfig.sh
           GG_PATCHES_ONLY=1 build-system/GGBuild.sh
+
+          # Allow expired fake provisioning profiles in rules_apple plisttool (GBox re-signs the IPA)
+          python3 - << 'PY'
+          p = "build-system/bazel-rules/rules_apple/tools/plisttool/plisttool.py"
+          with open(p, "r", encoding="utf-8") as f:
+              s = f.read()
+          old = "if expire and expire < datetime.datetime.now():"
+          new = "if False and expire and expire < datetime.datetime.now():"
+          assert old in s, f"Expected pattern not found in {p}"
+          s = s.replace(old, new, 1)
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Patched plisttool.py to allow expired fake provisioning profiles.")
+          PY
 
       - name: Import fake codesigning certificates
         run: |
