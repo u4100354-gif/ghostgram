@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 240
 
     steps:
@@ -24,6 +24,9 @@ jobs:
           sysctl -n hw.ncpu hw.memsize
           df -h
           ls -d /Applications/Xcode*.app || true
+          if [ -d /Applications/Xcode_27.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          fi
           xcode-select -p
           xcodebuild -version
 
