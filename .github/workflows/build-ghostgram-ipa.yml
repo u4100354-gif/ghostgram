@@ -83,6 +83,55 @@ jobs:
           print("Patched plisttool.py to allow expired fake provisioning profiles.")
           PY
 
+          # Sideload (GBox / ESign / AltStore) App Group fallback:
+          # When re-signed without a matching App Group entitlement,
+          # containerURLForSecurityApplicationGroupIdentifier: returns nil, causing
+          # AppDelegate to return early before attaching UI (black screen on launch).
+          cat << 'OBJC' > Telegram/Telegram-iOS/main.m
+          #import <UIKit/UIKit.h>
+          #import <objc/runtime.h>
+
+          @interface NSFileManager (GGSideloadAppGroup)
+          - (NSURL *)gg_containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier;
+          @end
+
+          @implementation NSFileManager (GGSideloadAppGroup)
+
+          - (NSURL *)gg_containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
+              NSURL *url = [self gg_containerURLForSecurityApplicationGroupIdentifier:groupIdentifier];
+              if (url != nil) {
+                  return url;
+              }
+              NSURL *base = [self URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+              if (base == nil) {
+                  base = [self URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+              }
+              if (base == nil) {
+                  return nil;
+              }
+              NSString *folder = groupIdentifier.length > 0 ? groupIdentifier : @"default";
+              NSURL *fallback = [[base URLByAppendingPathComponent:@"AppGroup" isDirectory:YES]
+                                  URLByAppendingPathComponent:folder
+                                                  isDirectory:YES];
+              [self createDirectoryAtURL:fallback withIntermediateDirectories:YES attributes:nil error:nil];
+              return fallback;
+          }
+
+          @end
+
+          int main(int argc, char *argv[]) {
+              @autoreleasepool {
+                  Method orig = class_getInstanceMethod([NSFileManager class], @selector(containerURLForSecurityApplicationGroupIdentifier:));
+                  Method swiz = class_getInstanceMethod([NSFileManager class], @selector(gg_containerURLForSecurityApplicationGroupIdentifier:));
+                  if (orig != NULL && swiz != NULL) {
+                      method_exchangeImplementations(orig, swiz);
+                  }
+                  return UIApplicationMain(argc, argv, @"Application", @"AppDelegate");
+              }
+          }
+          OBJC
+          echo "Patched Telegram/Telegram-iOS/main.m with sideload App Group fallback."
+
       - name: Import fake codesigning certificates
         run: |
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
@@ -128,4 +177,4 @@ jobs:
           TAG="ghostgram-${APP_VERSION}-b${BUILD_NUMBER}"
           gh release create "$TAG" build-output/ipa/Ghostgram.ipa \
             --title "Ghostgram ${APP_VERSION} (${BUILD_NUMBER})" \
-            --notes "Sideload IPA build of Ghostgram ${APP_VERSION} (build ${BUILD_NUMBER}) for GBox / TrollStore / AltStore / SideStore."
+            --notes "Sideload IPA build of Ghostgram ${APP_VERSION} (build ${BUILD_NUMBER}) for GBox / TrollStore / AltStore / SideStore. Includes App Group fallback for sideloading without App Group entitlements."
