@@ -69,7 +69,7 @@ jobs:
           build-system/GGXcodeConfig.sh
           GG_PATCHES_ONLY=1 build-system/GGBuild.sh
 
-          # Allow expired fake provisioning profiles in rules_apple plisttool (GBox re-signs the IPA)
+          # 1) Allow expired fake provisioning profiles in rules_apple plisttool (GBox/iApps re-signs the IPA)
           python3 - << 'PY'
           p = "build-system/bazel-rules/rules_apple/tools/plisttool/plisttool.py"
           with open(p, "r", encoding="utf-8") as f:
@@ -83,13 +83,11 @@ jobs:
           print("Patched plisttool.py to allow expired fake provisioning profiles.")
           PY
 
-          # Sideload (GBox / ESign / AltStore) App Group fallback:
-          # When re-signed without a matching App Group entitlement,
-          # containerURLForSecurityApplicationGroupIdentifier: returns nil, causing
-          # AppDelegate to return early before attaching UI (black screen on launch).
+          # 2) Sideload App Group fallback in main.m + set GG_SIDELOAD_FALLBACK=1 when triggered
           cat << 'OBJC' > Telegram/Telegram-iOS/main.m
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
+          #import <stdlib.h>
 
           @interface NSFileManager (GGSideloadAppGroup)
           - (NSURL *)gg_containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier;
@@ -102,6 +100,7 @@ jobs:
               if (url != nil) {
                   return url;
               }
+              setenv("GG_SIDELOAD_FALLBACK", "1", 1);
               NSURL *base = [self URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
               if (base == nil) {
                   base = [self URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
@@ -132,11 +131,262 @@ jobs:
           OBJC
           echo "Patched Telegram/Telegram-iOS/main.m with sideload App Group fallback."
 
-          # Disable iOS Game Mode / Apple Games overlay for sideloaded Metal builds
+          # 3) Disable iOS Game Mode / Apple Games overlay for sideloaded Metal builds
           plutil -replace LSSupportsGameMode -bool false Telegram/Telegram-iOS/InfoBazel.plist
           plutil -replace GCSupportsGameMode -bool false Telegram/Telegram-iOS/InfoBazel.plist
           plutil -replace LSApplicationCategoryType -string "public.app-category.social-networking" Telegram/Telegram-iOS/InfoBazel.plist
           echo "Patched InfoBazel.plist to disable Game Mode."
+
+          # 4) AorusGram-style background keep-alive & decrypted local notifications when sideloaded without App Groups
+          python3 - << 'PY'
+          # 4a) AppDelegate.swift: skip APNs registration in sideload fallback mode to avoid duplicate "You have a new message" pushes
+          p = "submodules/TelegramUI/Sources/AppDelegate.swift"
+          with open(p, "r", encoding="utf-8") as f:
+              s = f.read()
+          old = """        if #available(iOS 12.0, *) {
+            UIApplication.shared.registerForRemoteNotifications()
+        }"""
+          new = """        if #available(iOS 12.0, *) {
+            if getenv("GG_SIDELOAD_FALLBACK") != nil {
+                UIApplication.shared.unregisterForRemoteNotifications()
+            } else {
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+        }"""
+          assert old in s, f"Pattern not found in {p}"
+          s = s.replace(old, new, 1)
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Patched AppDelegate.swift for sideload push handling.")
+
+          # 4b) SharedWakeupManager.swift: silent audio background keep-alive + keep MTProto alive in background
+          p = "submodules/TelegramUI/Sources/SharedWakeupManager.swift"
+          with open(p, "r", encoding="utf-8") as f:
+              s = f.read()
+
+          old_prop = "    private var silenceAudioRenderer: MediaPlayerAudioRenderer?"
+          new_prop = """    private var silenceAudioRenderer: MediaPlayerAudioRenderer?
+    private var ggSilentKeepAlivePlayer: AVAudioPlayer?"""
+          assert old_prop in s, f"Prop pattern not found in {p}"
+          s = s.replace(old_prop, new_prop, 1)
+
+          old_call = "        self.updateAccounts(hasTasks: hasTasksForBackgroundExtension, endTaskAfterTransactionsComplete: endTaskAfterTransactionsComplete)"
+          new_call = """        self.ggUpdateSideloadKeepAlive()
+        self.updateAccounts(hasTasks: hasTasksForBackgroundExtension, endTaskAfterTransactionsComplete: endTaskAfterTransactionsComplete)"""
+          assert old_call in s, f"Call pattern not found in {p}"
+          s = s.replace(old_call, new_call, 1)
+
+          old_cond = "        if self.inForeground || self.hasActiveAudioSession || self.isInBackgroundExtension || self.backgroundProcessingTaskId != nil || self.backgroundStoryProcessingTaskId != nil || hasBackgroundLocationTask || (hasTasks && self.currentExternalCompletion != nil) || self.activeExplicitExtensionTimer != nil || self.silenceAudioRenderer != nil {"
+          new_cond = """        let ggSideloadKeepAlive = getenv("GG_SIDELOAD_FALLBACK") != nil
+        if self.inForeground || self.hasActiveAudioSession || self.isInBackgroundExtension || self.backgroundProcessingTaskId != nil || self.backgroundStoryProcessingTaskId != nil || hasBackgroundLocationTask || (hasTasks && self.currentExternalCompletion != nil) || self.activeExplicitExtensionTimer != nil || self.silenceAudioRenderer != nil || ggSideloadKeepAlive {"""
+          assert old_cond in s, f"Cond pattern not found in {p}"
+          s = s.replace(old_cond, new_cond, 1)
+
+          old_master = "                if (self.inForeground && primary) || !tasks.isEmpty || (self.activeExplicitExtensionTimer != nil && primary) {"
+          new_master = "                if (self.inForeground && primary) || !tasks.isEmpty || (self.activeExplicitExtensionTimer != nil && primary) || ggSideloadKeepAlive {"
+          assert old_master in s, f"Master pattern not found in {p}"
+          s = s.replace(old_master, new_master, 1)
+
+          helper = """    private func ggUpdateSideloadKeepAlive() {
+        guard getenv("GG_SIDELOAD_FALLBACK") != nil else {
+            return
+        }
+        if !self.inForeground && !self.hasActiveAudioSession {
+            if self.ggSilentKeepAlivePlayer == nil {
+                var wav = Data(count: 44 + 16000)
+                wav.withUnsafeMutableBytes { raw in
+                    guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    let header: [UInt8] = [
+                        0x52, 0x49, 0x46, 0x46, // RIFF
+                        0xa4, 0x3e, 0x00, 0x00, // 36 + 16000
+                        0x57, 0x41, 0x56, 0x45, // WAVE
+                        0x66, 0x6d, 0x74, 0x20, // fmt
+                        0x10, 0x00, 0x00, 0x00, // 16
+                        0x01, 0x00,             // PCM
+                        0x01, 0x00,             // mono
+                        0x40, 0x1f, 0x00, 0x00, // 8000 Hz
+                        0x80, 0x3e, 0x00, 0x00, // 16000 B/s
+                        0x02, 0x00,             // block align
+                        0x10, 0x00,             // 16-bit
+                        0x64, 0x61, 0x74, 0x61, // data
+                        0x80, 0x3e, 0x00, 0x00  // 16000
+                    ]
+                    for i in 0..<header.count {
+                        ptr[i] = header[i]
+                    }
+                }
+                let session = AVAudioSession.sharedInstance()
+                let _ = try? session.setCategory(.playback, options: [.mixWithOthers])
+                let _ = try? session.setActive(true)
+                if let player = try? AVAudioPlayer(data: wav) {
+                    player.numberOfLoops = -1
+                    player.volume = 0.0
+                    player.prepareToPlay()
+                    player.play()
+                    self.ggSilentKeepAlivePlayer = player
+                }
+            } else if let player = self.ggSilentKeepAlivePlayer, !player.isPlaying {
+                let session = AVAudioSession.sharedInstance()
+                let _ = try? session.setCategory(.playback, options: [.mixWithOthers])
+                let _ = try? session.setActive(true)
+                player.play()
+            }
+        } else if let player = self.ggSilentKeepAlivePlayer {
+            player.stop()
+            self.ggSilentKeepAlivePlayer = nil
+        }
+    }
+
+    private func updateAccounts("""
+          old_ua = "    private func updateAccounts("
+          assert old_ua in s, f"updateAccounts pattern not found in {p}"
+          s = s.replace(old_ua, helper, 1)
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Patched SharedWakeupManager.swift with sideload silent keep-alive.")
+
+          # 4c) ApplicationContext.swift: deliver decrypted local UNUserNotificationCenter alerts in background
+          p = "submodules/TelegramUI/Sources/ApplicationContext.swift"
+          with open(p, "r", encoding="utf-8") as f:
+              s = f.read()
+
+          old_imp = "import Intents"
+          new_imp = "import Intents\nimport UserNotifications"
+          assert old_imp in s, f"Import pattern not found in {p}"
+          s = s.replace(old_imp, new_imp, 1)
+
+          old_end = """                                    if let strongSelf = self {
+                                        let chatController = ChatControllerImpl(context: strongSelf.context, chatLocation: chatLocation.asChatLocation, mode: .overlay(strongSelf.rootController))
+                                        let presentationArguments = ChatControllerOverlayPresentationData(expandData: (nil, {}))
+                                        chatController.presentationArguments = presentationArguments
+                                        (strongSelf.rootController.viewControllers.last as? ViewController)?.present(chatController, in: .window(.root), with: ChatControllerOverlayPresentationData(expandData: expandData()))
+                                    }
+                                }))
+                            }
+                        })
+                    }
+                }
+            }
+        }))"""
+          # Match using the exact lines we observed in ApplicationContext.swift
+          old_end_exact = """                                    if let strongSelf = self {
+                                        let chatController = ChatControllerImpl(context: strongSelf.context, chatLocation: chatLocation.asChatLocation, mode: .overlay(strongSelf.rootController))
+                                        chatController.presentationArguments = ChatControllerOverlayPresentationData(expandData: expandData())
+                                        (strongSelf.rootController.viewControllers.last as? ViewController)?.present(chatController, in: .window(.root), with: ChatControllerOverlayPresentationData(expandData: expandData()))
+                                    }
+                                }))
+                            }
+                        })
+                    }
+                }
+            }
+        }))"""
+          new_end_exact = """                                    if let strongSelf = self {
+                                        let chatController = ChatControllerImpl(context: strongSelf.context, chatLocation: chatLocation.asChatLocation, mode: .overlay(strongSelf.rootController))
+                                        chatController.presentationArguments = ChatControllerOverlayPresentationData(expandData: expandData())
+                                        (strongSelf.rootController.viewControllers.last as? ViewController)?.present(chatController, in: .window(.root), with: ChatControllerOverlayPresentationData(expandData: expandData()))
+                                    }
+                                }))
+                            }
+                        })
+                    }
+                } else if getenv("GG_SIDELOAD_FALLBACK") != nil {
+                    for (bgMessages, _, bgNotify, bgThreadData) in messageList {
+                        guard bgNotify, let bgMessage = bgMessages.first, let bgPeer = bgMessage.peers[bgMessage.id.peerId] else {
+                            continue
+                        }
+                        if GGNotificationFilter.inAppDecision(message: bgMessage, accountId: strongSelf.context.account.id) == .disabled {
+                            continue
+                        }
+                        let bgMuted = bgMessage.attributes.contains(where: { attribute in
+                            if let attribute = attribute as? NotificationInfoMessageAttribute {
+                                return attribute.flags.contains(.muted)
+                            } else {
+                                return false
+                            }
+                        })
+                        if bgMuted {
+                            continue
+                        }
+                        if bgMessage.id.peerId == strongSelf.context.account.peerId && !bgMessage.flags.contains(.WasScheduled) {
+                            continue
+                        }
+                        if let forwardInfo = bgMessage.forwardInfo, forwardInfo.flags.contains(.isImported) {
+                            continue
+                        }
+                        let content = UNMutableNotificationContent()
+                        if GGContentPrivacyHooks.hidesContent(accountId: strongSelf.context.account.id, peerId: bgMessage.id.peerId) {
+                            content.title = "Ghostgram"
+                            content.body = "Новое сообщение"
+                        } else {
+                            let chatTitle = EnginePeer(bgPeer).compactDisplayTitle
+                            content.title = chatTitle.isEmpty ? "Ghostgram" : chatTitle
+                            if let author = bgMessage.author, author.id != bgPeer.id {
+                                let authorTitle = EnginePeer(author).compactDisplayTitle
+                                if !authorTitle.isEmpty {
+                                    content.subtitle = authorTitle
+                                }
+                            }
+                            if !bgMessage.text.isEmpty {
+                                content.body = bgMessage.text
+                            } else if let media = bgMessage.media.first {
+                                if media is TelegramMediaImage {
+                                    content.body = "📷 Фото"
+                                } else if let file = media as? TelegramMediaFile {
+                                    if file.isVoice {
+                                        content.body = "🎤 Голосовое сообщение"
+                                    } else if file.isInstantVideo {
+                                        content.body = "🎥 Видеосообщение"
+                                    } else if file.isSticker {
+                                        content.body = "🎨 Стикер"
+                                    } else if file.isAnimated {
+                                        content.body = "GIF"
+                                    } else if file.isVideo {
+                                        content.body = "🎥 Видео"
+                                    } else if file.isMusic {
+                                        content.body = "🎵 Аудио"
+                                    } else {
+                                        content.body = "📎 \(file.fileName ?? "Файл")"
+                                    }
+                                } else if media is TelegramMediaMap {
+                                    content.body = "📍 Геолокация"
+                                } else if media is TelegramMediaContact {
+                                    content.body = "👤 Контакт"
+                                } else if media is TelegramMediaPoll {
+                                    content.body = "📊 Опрос"
+                                } else {
+                                    content.body = "Новое сообщение"
+                                }
+                            } else {
+                                content.body = "Новое сообщение"
+                            }
+                        }
+                        content.sound = .default
+                        content.threadIdentifier = "\(bgMessage.id.peerId.toInt64())"
+                        var userInfo: [AnyHashable: Any] = [
+                            "peerId": bgMessage.id.peerId.toInt64(),
+                            "accountId": strongSelf.context.account.id.int64
+                        ]
+                        if let _ = bgThreadData, let threadId = bgMessage.threadId {
+                            userInfo["threadId"] = threadId
+                        }
+                        content.userInfo = userInfo
+                        let req = UNNotificationRequest(
+                            identifier: "gg-local-\(bgMessage.id.peerId.toInt64())-\(bgMessage.id.id)",
+                            content: content,
+                            trigger: nil
+                        )
+                        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+                    }
+                }
+            }
+        }))"""
+          assert old_end_exact in s, f"End pattern not found in {p}"
+          s = s.replace(old_end_exact, new_end_exact, 1)
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Patched ApplicationContext.swift with sideload local background notifications.")
+          PY
 
       - name: Import fake codesigning certificates
         run: |
@@ -183,4 +433,4 @@ jobs:
           TAG="ghostgram-${APP_VERSION}-b${BUILD_NUMBER}"
           gh release create "$TAG" build-output/ipa/Ghostgram.ipa \
             --title "Ghostgram ${APP_VERSION} (${BUILD_NUMBER})" \
-            --notes "Sideload IPA build of Ghostgram ${APP_VERSION} (build ${BUILD_NUMBER}) for GBox / TrollStore / AltStore / SideStore. Includes App Group fallback for sideloading without App Group entitlements."
+            --notes "Sideload IPA build of Ghostgram ${APP_VERSION} (build ${BUILD_NUMBER}) for GBox / iApps Store / ESign. Includes App Group fallback, Game Mode disabled, and AorusGram-style background keep-alive + decrypted local notifications."
