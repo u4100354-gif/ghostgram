@@ -75,7 +75,7 @@ subprocess.check_call(["plutil", "-replace", "GCSupportsGameMode", "-bool", "fal
 subprocess.check_call(["plutil", "-replace", "LSApplicationCategoryType", "-string", "public.app-category.social-networking", plist_path])
 print("Patched InfoBazel.plist to disable Game Mode.")
 
-# 4a) AppDelegate.swift: unregister APNs in sideload fallback mode to avoid duplicate "You have a new message" pushes
+# 4a) AppDelegate.swift: unregister APNs in sideload fallback mode at ALL registration sites to avoid duplicate "You have a new message" pushes
 replace_once(
     "submodules/TelegramUI/Sources/AppDelegate.swift",
     """        if #available(iOS 12.0, *) {
@@ -88,7 +88,31 @@ replace_once(
                 UIApplication.shared.registerForRemoteNotifications()
             }
         }""",
-    "sideload push registration",
+    "sideload push registration (launch)",
+)
+replace_once(
+    "submodules/TelegramUI/Sources/AppDelegate.swift",
+    """        DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 1.0, execute: {
+            UIApplication.shared.registerForRemoteNotifications()
+        })""",
+    """        DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 1.0, execute: {
+            if getenv("GG_SIDELOAD_FALLBACK") == nil {
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+        })""",
+    "sideload push registration (invalidation)",
+)
+replace_once(
+    "submodules/TelegramUI/Sources/AppDelegate.swift",
+    """                                Logger.shared.log("App \(self.episodeId)", "register for notifications: invoke registerForRemoteNotifications")
+                                UIApplication.shared.registerForRemoteNotifications()""",
+    """                                if getenv("GG_SIDELOAD_FALLBACK") != nil {
+                                    UIApplication.shared.unregisterForRemoteNotifications()
+                                } else {
+                                    Logger.shared.log("App \(self.episodeId)", "register for notifications: invoke registerForRemoteNotifications")
+                                    UIApplication.shared.registerForRemoteNotifications()
+                                }""",
+    "sideload push registration (authorized)",
 )
 
 # 4b) SharedWakeupManager.swift: silent audio background keep-alive + keep MTProto alive in background
