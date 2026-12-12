@@ -132,6 +132,12 @@ jobs:
           OBJC
           echo "Patched Telegram/Telegram-iOS/main.m with sideload App Group fallback."
 
+          # Disable iOS Game Mode / Apple Games overlay for sideloaded Metal builds
+          plutil -replace LSSupportsGameMode -bool false Telegram/Telegram-iOS/InfoBazel.plist
+          plutil -replace GCSupportsGameMode -bool false Telegram/Telegram-iOS/InfoBazel.plist
+          plutil -replace LSApplicationCategoryType -string "public.app-category.social-networking" Telegram/Telegram-iOS/InfoBazel.plist
+          echo "Patched InfoBazel.plist to disable Game Mode."
+
       - name: Import fake codesigning certificates
         run: |
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
