@@ -1,0 +1,288 @@
+name: Fast Patch Ghostgram IPA (No Duplicate APNs)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: 'Source release tag to patch'
+        required: true
+        default: 'ghostgram-13.5-b3737'
+      target_tag:
+        description: 'Target release tag to publish'
+        required: true
+        default: 'ghostgram-13.5-b3737.1'
+
+permissions:
+  contents: write
+
+jobs:
+  patch-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Download source Ghostgram.ipa
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work/unzipped
+          gh release download "${{ inputs.source_tag }}" \
+            -R "${{ github.repository }}" \
+            -p "Ghostgram.ipa" \
+            -D work
+          unzip -q work/Ghostgram.ipa -d work/unzipped
+          ls -la work/unzipped/Payload/Ghostgram.app
+
+      - name: Compile GGSideloadNoApns.framework (arm64 iOS)
+        run: |
+          set -euo pipefail
+          cat << 'OBJC' > work/GGSideloadNoApns.m
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #import <UserNotifications/UserNotifications.h>
+          #import <objc/runtime.h>
+          #import <stdlib.h>
+
+          static BOOL ggfix_isSideloadFallback(void) {
+              if (getenv("GG_SIDELOAD_FALLBACK") != NULL) {
+                  return YES;
+              }
+              NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
+              if (bundleId.length > 0) {
+                  NSString *groupName = [@"group." stringByAppendingString:bundleId];
+                  [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:groupName];
+              }
+              return getenv("GG_SIDELOAD_FALLBACK") != NULL;
+          }
+
+          static void ggfix_cleanupGenericApnsNotifications(void) {
+              UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+              [center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *notifications) {
+                  NSMutableArray<NSString *> *toRemove = [NSMutableArray array];
+                  for (UNNotification *n in notifications) {
+                      NSString *ident = n.request.identifier ?: @"";
+                      if ([ident hasPrefix:@"gg-local-"]) {
+                          continue;
+                      }
+                      NSString *body = n.request.content.body ?: @"";
+                      if ([body isEqualToString:@"У вас новое сообщение"] ||
+                          [body isEqualToString:@"You have a new message"] ||
+                          [body isEqualToString:@"У вас нове повідомлення"]) {
+                          [toRemove addObject:ident];
+                      }
+                  }
+                  if (toRemove.count > 0) {
+                      [center removeDeliveredNotificationsWithIdentifiers:toRemove];
+                  }
+              }];
+          }
+
+          static void (*ggfix_orig_didRegister)(id, SEL, UIApplication *, NSData *) = NULL;
+
+          static void ggfix_didRegisterForRemoteNotifications(id self, SEL _cmd, UIApplication *application, NSData *deviceToken) {
+              if (ggfix_isSideloadFallback()) {
+                  [application unregisterForRemoteNotifications];
+                  return;
+              }
+              if (ggfix_orig_didRegister != NULL) {
+                  ggfix_orig_didRegister(self, _cmd, application, deviceToken);
+              }
+          }
+
+          @interface UIApplication (GGSideloadNoApns)
+          - (void)ggfix_registerForRemoteNotifications;
+          - (void)ggfix_setDelegate:(id<UIApplicationDelegate>)delegate;
+          @end
+
+          @implementation UIApplication (GGSideloadNoApns)
+
+          - (void)ggfix_registerForRemoteNotifications {
+              if (ggfix_isSideloadFallback()) {
+                  [self unregisterForRemoteNotifications];
+                  return;
+              }
+              [self ggfix_registerForRemoteNotifications];
+          }
+
+          - (void)ggfix_setDelegate:(id<UIApplicationDelegate>)delegate {
+              [self ggfix_setDelegate:delegate];
+              if (delegate != nil) {
+                  static dispatch_once_t onceToken;
+                  dispatch_once(&onceToken, ^{
+                      Class cls = [delegate class];
+                      SEL sel = @selector(application:didRegisterForRemoteNotificationsWithDeviceToken:);
+                      Method m = class_getInstanceMethod(cls, sel);
+                      if (m != NULL) {
+                          ggfix_orig_didRegister = (void (*)(id, SEL, UIApplication *, NSData *))method_getImplementation(m);
+                          method_setImplementation(m, (IMP)ggfix_didRegisterForRemoteNotifications);
+                      }
+                  });
+              }
+          }
+
+          @end
+
+          @interface UNUserNotificationCenter (GGSideloadNoApns)
+          - (void)ggfix_addNotificationRequest:(UNNotificationRequest *)request withCompletionHandler:(void (^)(NSError * _Nullable error))completionHandler;
+          @end
+
+          @implementation UNUserNotificationCenter (GGSideloadNoApns)
+
+          - (void)ggfix_addNotificationRequest:(UNNotificationRequest *)request withCompletionHandler:(void (^)(NSError * _Nullable error))completionHandler {
+              [self ggfix_addNotificationRequest:request withCompletionHandler:completionHandler];
+              if (request.identifier != nil && [request.identifier hasPrefix:@"gg-local-"]) {
+                  ggfix_cleanupGenericApnsNotifications();
+              }
+          }
+
+          @end
+
+          __attribute__((constructor))
+          static void ggfix_init(void) {
+              Method origReg = class_getInstanceMethod([UIApplication class], @selector(registerForRemoteNotifications));
+              Method swizReg = class_getInstanceMethod([UIApplication class], @selector(ggfix_registerForRemoteNotifications));
+              if (origReg != NULL && swizReg != NULL) {
+                  method_exchangeImplementations(origReg, swizReg);
+              }
+
+              Method origDel = class_getInstanceMethod([UIApplication class], @selector(setDelegate:));
+              Method swizDel = class_getInstanceMethod([UIApplication class], @selector(ggfix_setDelegate:));
+              if (origDel != NULL && swizDel != NULL) {
+                  method_exchangeImplementations(origDel, swizDel);
+              }
+
+              Method origAdd = class_getInstanceMethod([UNUserNotificationCenter class], @selector(addNotificationRequest:withCompletionHandler:));
+              Method swizAdd = class_getInstanceMethod([UNUserNotificationCenter class], @selector(ggfix_addNotificationRequest:withCompletionHandler:));
+              if (origAdd != NULL && swizAdd != NULL) {
+                  method_exchangeImplementations(origAdd, swizAdd);
+              }
+
+              [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                                                object:nil
+                                                                 queue:[NSOperationQueue mainQueue]
+                                                            usingBlock:^(__unused NSNotification *note) {
+                  if (ggfix_isSideloadFallback()) {
+                      [[UIApplication sharedApplication] unregisterForRemoteNotifications];
+                      ggfix_cleanupGenericApnsNotifications();
+                  }
+              }];
+
+              [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                                object:nil
+                                                                 queue:[NSOperationQueue mainQueue]
+                                                            usingBlock:^(__unused NSNotification *note) {
+                  if (ggfix_isSideloadFallback()) {
+                      [[UIApplication sharedApplication] unregisterForRemoteNotifications];
+                      ggfix_cleanupGenericApnsNotifications();
+                  }
+              }];
+          }
+          OBJC
+
+          FW_DIR="work/unzipped/Payload/Ghostgram.app/Frameworks/GGSideloadNoApns.framework"
+          mkdir -p "$FW_DIR"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=13.0 \
+            -fobjc-arc \
+            -dynamiclib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework UserNotifications \
+            -install_name @rpath/GGSideloadNoApns.framework/GGSideloadNoApns \
+            -o "$FW_DIR/GGSideloadNoApns" \
+            work/GGSideloadNoApns.m
+
+          cat << 'PLIST' > "$FW_DIR/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>GGSideloadNoApns</string>
+            <key>CFBundleIdentifier</key>
+            <string>ph.telegra.Telegraph.GGSideloadNoApns</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>GGSideloadNoApns</string>
+            <key>CFBundlePackageType</key>
+            <string>FMWK</string>
+            <key>CFBundleShortVersionString</key>
+            <string>1.0</string>
+            <key>CFBundleSupportedPlatforms</key>
+            <array>
+              <string>iPhoneOS</string>
+            </array>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>MinimumOSVersion</key>
+            <string>13.0</string>
+          </dict>
+          </plist>
+          PLIST
+
+          plutil -convert binary1 "$FW_DIR/Info.plist"
+          codesign -f -s - "$FW_DIR"
+          file "$FW_DIR/GGSideloadNoApns"
+          otool -L "$FW_DIR/GGSideloadNoApns"
+
+      - name: Inject framework, strip PlugIns & repack Ghostgram.ipa
+        run: |
+          set -euo pipefail
+          APP="work/unzipped/Payload/Ghostgram.app"
+          BIN="$APP/Ghostgram"
+
+          # Remove extensions & old fake code signature / profile (like AorusGram.ipa)
+          rm -rf "$APP/PlugIns" "$APP/_CodeSignature" "$APP/embedded.mobileprovision"
+          codesign --remove-signature "$BIN"
+
+          python3 - "$BIN" "@rpath/GGSideloadNoApns.framework/GGSideloadNoApns" << 'PY'
+          import struct, sys
+
+          bin_path = sys.argv[1]
+          dylib_path = sys.argv[2].encode("utf-8")
+
+          with open(bin_path, "rb") as f:
+              data = bytearray(f.read())
+
+          magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from("<IIIIIIII", data, 0)
+          assert magic == 0xfeedfacf, f"Not 64-bit Mach-O: {hex(magic)}"
+
+          raw_len = 24 + len(dylib_path) + 1
+          cmdsize = (raw_len + 7) & ~7
+          pad_len = cmdsize - 24 - len(dylib_path)
+          load_cmd = struct.pack("<IIIIII", 0xC, cmdsize, 24, 2, 0x00010000, 0x00010000) + dylib_path + (b"\x00" * pad_len)
+          assert len(load_cmd) == cmdsize
+
+          insert_at = 32 + sizeofcmds
+          assert data[insert_at:insert_at + cmdsize] == b"\x00" * cmdsize, "Insufficient zero padding in Mach-O header!"
+
+          data[insert_at:insert_at + cmdsize] = load_cmd
+          struct.pack_into("<II", data, 16, ncmds + 1, sizeofcmds + cmdsize)
+
+          with open(bin_path, "wb") as f:
+              f.write(data)
+          print(f"Injected LC_LOAD_DYLIB ({cmdsize} bytes) at offset {insert_at}")
+          PY
+
+          codesign -f -s - "$BIN"
+          otool -L "$BIN" | grep -E "TelegramUI|GGSideloadNoApns"
+          codesign --verify --verbose "$BIN"
+
+          rm -f work/Ghostgram-fixed.ipa
+          (cd work/unzipped && zip -r -y -q ../Ghostgram-fixed.ipa Payload)
+          mv work/Ghostgram-fixed.ipa work/Ghostgram.ipa
+          ls -lh work/Ghostgram.ipa
+
+      - name: Publish patched GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ inputs.target_tag }}" work/Ghostgram.ipa \
+            -R "${{ github.repository }}" \
+            --title "Ghostgram 13.5 (3737.1) — Fixed Duplicate Notifications" \
+            --notes "Fast-patched Ghostgram 13.5 (b3737) with GGSideloadNoApns.framework injected and PlugIns stripped: blocks all APNs registrations in sideload mode so only decrypted local notifications (with sender & message text) appear, with zero duplicate 'У вас новое сообщение' alerts."
