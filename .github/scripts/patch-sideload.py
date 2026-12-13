@@ -150,7 +150,7 @@ final class GGSideloadBackgroundNotifier {
                 self.subscriptions[existingId]?.dispose()
                 self.subscriptions.removeValue(forKey: existingId)
             }
-            for (recordId, accountContext) in accounts where self.subscriptions[recordId] == nil {
+            for (recordId, accountContext, _) in accounts where self.subscriptions[recordId] == nil {
                 self.subscribe(recordId: recordId, account: accountContext.account)
             }
         }))
