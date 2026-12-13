@@ -86,13 +86,23 @@ import AccountContext
 import AppLock
 import GGFeaturesShared
 
-final class GGSideloadBackgroundNotifier {
+final class GGSideloadBackgroundNotifier: @unchecked Sendable {
+    private struct DeliveredItem: Sendable {
+        let identifier: String
+        let peerIdValue: Int64
+        let namespace: Int32
+        let id: Int32
+    }
+
     private final class AccountSubscription {
         let account: Account
         let messagesDisposable: Disposable
         let reactionsDisposable: Disposable
         let badgeDisposable: Disposable
         let nameDisposable: Disposable
+        let readMessagesDisposable: Disposable
+        let watchedReadStatesDisposable = MetaDisposable()
+        var watchedPeers: Set<PeerId> = []
         var unreadCount: Int32 = 0
         var displayName: String = ""
 
@@ -101,13 +111,15 @@ final class GGSideloadBackgroundNotifier {
             messagesDisposable: Disposable,
             reactionsDisposable: Disposable,
             badgeDisposable: Disposable,
-            nameDisposable: Disposable
+            nameDisposable: Disposable,
+            readMessagesDisposable: Disposable
         ) {
             self.account = account
             self.messagesDisposable = messagesDisposable
             self.reactionsDisposable = reactionsDisposable
             self.badgeDisposable = badgeDisposable
             self.nameDisposable = nameDisposable
+            self.readMessagesDisposable = readMessagesDisposable
         }
 
         func dispose() {
@@ -115,6 +127,8 @@ final class GGSideloadBackgroundNotifier {
             self.reactionsDisposable.dispose()
             self.badgeDisposable.dispose()
             self.nameDisposable.dispose()
+            self.readMessagesDisposable.dispose()
+            self.watchedReadStatesDisposable.dispose()
         }
     }
 
@@ -122,6 +136,8 @@ final class GGSideloadBackgroundNotifier {
     private let accountsDisposable = MetaDisposable()
     private let lockStateDisposable = MetaDisposable()
     private let pendingFetchDisposables = DisposableSet()
+    private let reconcileDisposables = DisposableSet()
+    private var reconcileTimer: SwiftSignalKit.Timer?
 
     private var subscriptions: [AccountRecordId: AccountSubscription] = [:]
     private var isAppLocked: Bool = false
@@ -157,9 +173,11 @@ final class GGSideloadBackgroundNotifier {
     }
 
     deinit {
+        self.reconcileTimer?.invalidate()
         self.accountsDisposable.dispose()
         self.lockStateDisposable.dispose()
         self.pendingFetchDisposables.dispose()
+        self.reconcileDisposables.dispose()
         for sub in self.subscriptions.values {
             sub.dispose()
         }
@@ -193,6 +211,7 @@ final class GGSideloadBackgroundNotifier {
                 }
                 self.subscriptions[recordId]?.unreadCount = count
                 self.syncAppIconBadge()
+                self.scheduleReconcileDeliveredNotifications()
             })
         } else {
             badgeDisposable = EmptyDisposable
@@ -206,13 +225,161 @@ final class GGSideloadBackgroundNotifier {
             self.subscriptions[recordId]?.displayName = peer.compactDisplayTitle
         })
 
+        let readMessagesDisposable = (account.stateManager.appliedIncomingReadMessages
+        |> deliverOnMainQueue).start(next: { [weak self] _ in
+            self?.scheduleReconcileDeliveredNotifications()
+        })
+
         self.subscriptions[recordId] = AccountSubscription(
             account: account,
             messagesDisposable: messagesDisposable,
             reactionsDisposable: reactionsDisposable,
             badgeDisposable: badgeDisposable,
-            nameDisposable: nameDisposable
+            nameDisposable: nameDisposable,
+            readMessagesDisposable: readMessagesDisposable
         )
+        self.scheduleReconcileDeliveredNotifications()
+    }
+
+    private func trackNotifiedPeer(recordId: AccountRecordId, peerId: PeerId) {
+        guard let sub = self.subscriptions[recordId] else {
+            return
+        }
+        if sub.watchedPeers.insert(peerId).inserted {
+            self.refreshWatchedReadStates(recordId: recordId)
+        }
+    }
+
+    private func refreshWatchedReadStates(recordId: AccountRecordId) {
+        guard let sub = self.subscriptions[recordId] else {
+            return
+        }
+        if sub.watchedPeers.isEmpty {
+            sub.watchedReadStatesDisposable.set(nil)
+            return
+        }
+        let keys = sub.watchedPeers.map { PostboxViewKey.combinedReadState(peerId: $0, handleThreads: true) }
+        sub.watchedReadStatesDisposable.set((sub.account.postbox.combinedView(keys: keys)
+        |> deliverOnMainQueue).start(next: { [weak self] _ in
+            self?.scheduleReconcileDeliveredNotifications()
+        }))
+    }
+
+    private func scheduleReconcileDeliveredNotifications() {
+        self.reconcileTimer?.invalidate()
+        let timer = SwiftSignalKit.Timer(timeout: 0.25, repeat: false, completion: { [weak self] in
+            self?.reconcileDeliveredNotifications()
+        }, queue: Queue.mainQueue())
+        self.reconcileTimer = timer
+        timer.start()
+    }
+
+    private func reconcileDeliveredNotifications() {
+        self.reconcileTimer = nil
+        UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] notifications in
+            var itemsByAccount: [Int64: [DeliveredItem]] = [:]
+            for n in notifications {
+                let info = n.request.content.userInfo
+                guard let peerIdNum = info["peerId"] as? NSNumber,
+                      let nsNum = info["messageId.namespace"] as? NSNumber,
+                      let idNum = info["messageId.id"] as? NSNumber else {
+                    continue
+                }
+                let accountIdVal = (info["accountId"] as? NSNumber)?.int64Value ?? 0
+                let item = DeliveredItem(
+                    identifier: n.request.identifier,
+                    peerIdValue: peerIdNum.int64Value,
+                    namespace: nsNum.int32Value,
+                    id: idNum.int32Value
+                )
+                itemsByAccount[accountIdVal, default: []].append(item)
+            }
+            Queue.mainQueue().async {
+                guard let self else {
+                    return
+                }
+                self.reconcileDeliveredItems(itemsByAccount: itemsByAccount)
+            }
+        }
+    }
+
+    private func reconcileDeliveredItems(itemsByAccount: [Int64: [DeliveredItem]]) {
+        if itemsByAccount.isEmpty {
+            for (recordId, sub) in self.subscriptions where !sub.watchedPeers.isEmpty {
+                sub.watchedPeers.removeAll()
+                self.refreshWatchedReadStates(recordId: recordId)
+            }
+            return
+        }
+
+        for (recordId, sub) in self.subscriptions {
+            let matchingItems: [DeliveredItem]
+            if let exact = itemsByAccount[sub.account.id.int64] {
+                matchingItems = exact
+            } else if self.subscriptions.count == 1, let fallback = itemsByAccount[0] {
+                matchingItems = fallback
+            } else {
+                matchingItems = []
+            }
+
+            if matchingItems.isEmpty {
+                if !sub.watchedPeers.isEmpty {
+                    sub.watchedPeers.removeAll()
+                    self.refreshWatchedReadStates(recordId: recordId)
+                }
+                continue
+            }
+
+            let disp = (sub.account.postbox.transaction { transaction -> ([String], Set<PeerId>) in
+                var toRemove: [String] = []
+                var remainingPeers = Set<PeerId>()
+                for item in matchingItems {
+                    let peerId = PeerId(item.peerIdValue)
+                    let readState = transaction.getCombinedPeerReadState(peerId)
+                    var isRead = false
+                    if let readState {
+                        if readState.count == 0 {
+                            isRead = true
+                        } else {
+                            for (stateNs, state) in readState.states where stateNs == item.namespace {
+                                switch state {
+                                case let .idBased(maxIncomingReadId, _, _, _, _):
+                                    if item.id <= maxIncomingReadId {
+                                        isRead = true
+                                    }
+                                case let .indexBased(maxIncomingReadIndex, _, _, _):
+                                    if item.id <= maxIncomingReadIndex.id.id {
+                                        isRead = true
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        isRead = true
+                    }
+
+                    if isRead {
+                        toRemove.append(item.identifier)
+                    } else {
+                        remainingPeers.insert(peerId)
+                    }
+                }
+                return (toRemove, remainingPeers)
+            }
+            |> deliverOnMainQueue).start(next: { [weak self] toRemove, remainingPeers in
+                if !toRemove.isEmpty {
+                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: toRemove)
+                }
+                guard let self, let currentSub = self.subscriptions[recordId] else {
+                    return
+                }
+                if currentSub.watchedPeers != remainingPeers {
+                    currentSub.watchedPeers = remainingPeers
+                    self.refreshWatchedReadStates(recordId: recordId)
+                }
+            })
+            self.reconcileDisposables.add(disp)
+        }
     }
 
     private func totalUnreadBadgeCount() -> Int {
@@ -327,6 +494,7 @@ final class GGSideloadBackgroundNotifier {
                 content.userInfo = userInfo
                 let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
                 UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+                self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)
                 continue
             }
 
@@ -377,6 +545,7 @@ final class GGSideloadBackgroundNotifier {
                     )
                     let req = UNNotificationRequest(identifier: identifier, content: finalContent, trigger: nil)
                     UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+                    self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)
                 }
 
                 if let photoMedia {
@@ -439,6 +608,7 @@ final class GGSideloadBackgroundNotifier {
                 content.userInfo = userInfo
                 let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
                 UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+                self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)
                 continue
             }
 
@@ -488,6 +658,7 @@ final class GGSideloadBackgroundNotifier {
                 )
                 let req = UNNotificationRequest(identifier: identifier, content: finalContent, trigger: nil)
                 UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+                self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)
             }
         }
     }
