@@ -135,7 +135,7 @@ final class GGSideloadBackgroundNotifier {
             return
         }
 
-        self.lockStateDisposable.set((appLockContext.isCurrentlyLocked
+        self.lockStateDisposable.set((appLockContext.isPasscodeLocked
         |> deliverOnMainQueue).start(next: { [weak self] locked in
             self?.isAppLocked = locked
         }))
