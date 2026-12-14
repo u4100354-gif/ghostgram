@@ -100,15 +100,8 @@ jobs:
             mv -f build-output/ipa/Telegram.ipa build-output/ipa/Ghostgram.ipa
           fi
 
-          # Post-process built IPA: disable iOS Game Mode / Apple Games in final Info.plist & strip PlugIns
-          rm -rf build-output/repack && mkdir -p build-output/repack
-          unzip -q build-output/ipa/Ghostgram.ipa -d build-output/repack
-          PLIST="build-output/repack/Payload/Ghostgram.app/Info.plist"
-          plutil -replace LSSupportsGameMode -bool false "$PLIST"
-          plutil -replace GCSupportsGameMode -bool false "$PLIST"
-          plutil -replace LSApplicationCategoryType -string "public.app-category.social-networking" "$PLIST"
-          rm -rf build-output/repack/Payload/Ghostgram.app/PlugIns
-          (cd build-output/repack && zip -r -y -q ../ipa/Ghostgram.ipa Payload)
+          # Post-process built IPA: permanent com.ghostgram.app Bundle ID, incrementing version, Game Mode off, strip PlugIns
+          python3 .github/scripts/postprocess-ipa.py build-output/ipa/Ghostgram.ipa "${APP_VERSION}" "${BUILD_NUMBER}"
           ls -lh build-output/ipa/Ghostgram.ipa
 
       - name: Upload Ghostgram.ipa artifact

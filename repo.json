@@ -1,0 +1,37 @@
+{
+  "name": "Ghostgram Sideload Repo",
+  "identifier": "com.ghostgram.sideload.repo",
+  "subtitle": "Personal Ghostgram iOS builds",
+  "description": "Auto-updated Ghostgram iOS sideload builds with permanent Bundle ID (com.ghostgram.app).",
+  "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/Telegram/Telegram-iOS/Images.xcassets/AppIcon.appiconset/Icon-App-60x60@3x.png",
+  "website": "https://github.com/u4100354-gif/ghostgram",
+  "apps": [
+    {
+      "name": "Ghostgram",
+      "bundleIdentifier": "com.ghostgram.app",
+      "bundleID": "com.ghostgram.app",
+      "developerName": "Ghostgram Sideload",
+      "subtitle": "Enhanced Telegram client for iOS",
+      "localizedDescription": "Ghostgram sideload build for iOS.",
+      "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/Telegram/Telegram-iOS/Images.xcassets/AppIcon.appiconset/Icon-App-60x60@3x.png",
+      "tintColor": "007AFF",
+      "version": "13.5.3740",
+      "versionDate": "2026-12-13",
+      "versionDescription": "Ghostgram 13.5 (build 3740)",
+      "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3740/Ghostgram.ipa",
+      "size": 122683392,
+      "versions": [
+        {
+          "version": "13.5.3740",
+          "buildVersion": "3740",
+          "date": "2026-12-13",
+          "localizedDescription": "Ghostgram 13.5 (build 3740)",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3740/Ghostgram.ipa",
+          "size": 122683392,
+          "minOSVersion": "15.0"
+        }
+      ]
+    }
+  ],
+  "news": []
+}

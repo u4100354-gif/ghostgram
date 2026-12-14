@@ -1,5 +1,4 @@
 import os
-import subprocess
 import sys
 
 
@@ -73,955 +72,36 @@ with open("Telegram/Telegram-iOS/main.m", "w", encoding="utf-8") as f:
     f.write(main_m)
 print("Patched Telegram/Telegram-iOS/main.m with sideload App Group fallback.")
 
-# 3) Write full-featured GGSideloadNotifications.swift into submodules/TelegramUI/Sources/
-gg_notif_swift = r"""import Foundation
-import UIKit
-import Intents
-import UserNotifications
-import SwiftSignalKit
-import Postbox
-import TelegramCore
-import TelegramUIPreferences
-import AccountContext
-import AppLock
-import GGFeaturesShared
-
-final class GGSideloadBackgroundNotifier: @unchecked Sendable {
-    private struct DeliveredItem: Sendable {
-        let identifier: String
-        let peerIdValue: Int64
-        let namespace: Int32
-        let id: Int32
-    }
-
-    private final class AccountSubscription {
-        let account: Account
-        let messagesDisposable: Disposable
-        let reactionsDisposable: Disposable
-        let badgeDisposable: Disposable
-        let nameDisposable: Disposable
-        let readMessagesDisposable: Disposable
-        let watchedReadStatesDisposable = MetaDisposable()
-        var watchedPeers: Set<PeerId> = []
-        var unreadCount: Int32 = 0
-        var displayName: String = ""
-
-        init(
-            account: Account,
-            messagesDisposable: Disposable,
-            reactionsDisposable: Disposable,
-            badgeDisposable: Disposable,
-            nameDisposable: Disposable,
-            readMessagesDisposable: Disposable
-        ) {
-            self.account = account
-            self.messagesDisposable = messagesDisposable
-            self.reactionsDisposable = reactionsDisposable
-            self.badgeDisposable = badgeDisposable
-            self.nameDisposable = nameDisposable
-            self.readMessagesDisposable = readMessagesDisposable
-        }
-
-        func dispose() {
-            self.messagesDisposable.dispose()
-            self.reactionsDisposable.dispose()
-            self.badgeDisposable.dispose()
-            self.nameDisposable.dispose()
-            self.readMessagesDisposable.dispose()
-            self.watchedReadStatesDisposable.dispose()
-        }
-    }
-
-    private weak var sharedContext: SharedAccountContextImpl?
-    private let accountsDisposable = MetaDisposable()
-    private let lockStateDisposable = MetaDisposable()
-    private let pendingFetchDisposables = DisposableSet()
-    private let reconcileDisposables = DisposableSet()
-    private var reconcileTimer: SwiftSignalKit.Timer?
-
-    private var subscriptions: [AccountRecordId: AccountSubscription] = [:]
-    private var isAppLocked: Bool = false
-    private var avatarCache: [PeerId: Data] = [:]
-    private var lastSoundTimeByPeer: [PeerId: CFAbsoluteTime] = [:]
-
-    init(sharedContext: SharedAccountContextImpl, appLockContext: AppLockContextImpl) {
-        self.sharedContext = sharedContext
-
-        guard getenv("GG_SIDELOAD_FALLBACK") != nil else {
-            return
-        }
-
-        self.lockStateDisposable.set((appLockContext.isPasscodeLocked
-        |> deliverOnMainQueue).start(next: { [weak self] locked in
-            self?.isAppLocked = locked
-        }))
-
-        self.accountsDisposable.set((sharedContext.activeAccountContexts
-        |> deliverOnMainQueue).start(next: { [weak self] _, accounts, _ in
-            guard let self else {
-                return
-            }
-            let activeIds = Set(accounts.map { $0.0 })
-            for existingId in Array(self.subscriptions.keys) where !activeIds.contains(existingId) {
-                self.subscriptions[existingId]?.dispose()
-                self.subscriptions.removeValue(forKey: existingId)
-            }
-            for (recordId, accountContext, _) in accounts where self.subscriptions[recordId] == nil {
-                self.subscribe(recordId: recordId, account: accountContext.account)
-            }
-        }))
-    }
-
-    deinit {
-        self.reconcileTimer?.invalidate()
-        self.accountsDisposable.dispose()
-        self.lockStateDisposable.dispose()
-        self.pendingFetchDisposables.dispose()
-        self.reconcileDisposables.dispose()
-        for sub in self.subscriptions.values {
-            sub.dispose()
-        }
-    }
-
-    private func subscribe(recordId: AccountRecordId, account: Account) {
-        let engine = TelegramEngine(account: account)
-
-        let messagesDisposable = (account.stateManager.notificationMessages
-        |> deliverOnMainQueue).start(next: { [weak self] messageList in
-            guard let self else {
-                return
-            }
-            self.handleIncomingMessages(recordId: recordId, account: account, messageList: messageList)
-        })
-
-        let reactionsDisposable = (account.stateManager.reactionNotifications
-        |> deliverOnMainQueue).start(next: { [weak self] reactions in
-            guard let self else {
-                return
-            }
-            self.handleIncomingReactions(recordId: recordId, account: account, reactions: reactions)
-        })
-
-        let badgeDisposable: Disposable
-        if let sharedContext = self.sharedContext {
-            badgeDisposable = (renderedTotalUnreadCount(accountManager: sharedContext.accountManager, engine: engine)
-            |> deliverOnMainQueue).start(next: { [weak self] count, _ in
-                guard let self else {
-                    return
-                }
-                self.subscriptions[recordId]?.unreadCount = count
-                self.syncAppIconBadge()
-                self.scheduleReconcileDeliveredNotifications()
-            })
-        } else {
-            badgeDisposable = EmptyDisposable
-        }
-
-        let nameDisposable = (engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: account.peerId))
-        |> deliverOnMainQueue).start(next: { [weak self] peer in
-            guard let self, let peer else {
-                return
-            }
-            self.subscriptions[recordId]?.displayName = peer.compactDisplayTitle
-        })
-
-        let readMessagesDisposable = (account.stateManager.appliedIncomingReadMessages
-        |> deliverOnMainQueue).start(next: { [weak self] _ in
-            self?.scheduleReconcileDeliveredNotifications()
-        })
-
-        self.subscriptions[recordId] = AccountSubscription(
-            account: account,
-            messagesDisposable: messagesDisposable,
-            reactionsDisposable: reactionsDisposable,
-            badgeDisposable: badgeDisposable,
-            nameDisposable: nameDisposable,
-            readMessagesDisposable: readMessagesDisposable
-        )
-        self.scheduleReconcileDeliveredNotifications()
-    }
-
-    private func trackNotifiedPeer(recordId: AccountRecordId, peerId: PeerId) {
-        guard let sub = self.subscriptions[recordId] else {
-            return
-        }
-        if sub.watchedPeers.insert(peerId).inserted {
-            self.refreshWatchedReadStates(recordId: recordId)
-        }
-    }
-
-    private func refreshWatchedReadStates(recordId: AccountRecordId) {
-        guard let sub = self.subscriptions[recordId] else {
-            return
-        }
-        if sub.watchedPeers.isEmpty {
-            sub.watchedReadStatesDisposable.set(nil)
-            return
-        }
-        let keys = sub.watchedPeers.map { PostboxViewKey.combinedReadState(peerId: $0, handleThreads: true) }
-        sub.watchedReadStatesDisposable.set((sub.account.postbox.combinedView(keys: keys)
-        |> deliverOnMainQueue).start(next: { [weak self] _ in
-            self?.scheduleReconcileDeliveredNotifications()
-        }))
-    }
-
-    private func scheduleReconcileDeliveredNotifications() {
-        self.reconcileTimer?.invalidate()
-        let timer = SwiftSignalKit.Timer(timeout: 0.25, repeat: false, completion: { [weak self] in
-            self?.reconcileDeliveredNotifications()
-        }, queue: Queue.mainQueue())
-        self.reconcileTimer = timer
-        timer.start()
-    }
-
-    private func reconcileDeliveredNotifications() {
-        self.reconcileTimer = nil
-        UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] notifications in
-            var itemsByAccount: [Int64: [DeliveredItem]] = [:]
-            for n in notifications {
-                let info = n.request.content.userInfo
-                guard let peerIdNum = info["peerId"] as? NSNumber,
-                      let nsNum = info["messageId.namespace"] as? NSNumber,
-                      let idNum = info["messageId.id"] as? NSNumber else {
-                    continue
-                }
-                let accountIdVal = (info["accountId"] as? NSNumber)?.int64Value ?? 0
-                let item = DeliveredItem(
-                    identifier: n.request.identifier,
-                    peerIdValue: peerIdNum.int64Value,
-                    namespace: nsNum.int32Value,
-                    id: idNum.int32Value
-                )
-                itemsByAccount[accountIdVal, default: []].append(item)
-            }
-            Queue.mainQueue().async {
-                guard let self else {
-                    return
-                }
-                self.reconcileDeliveredItems(itemsByAccount: itemsByAccount)
-            }
-        }
-    }
-
-    private func reconcileDeliveredItems(itemsByAccount: [Int64: [DeliveredItem]]) {
-        if itemsByAccount.isEmpty {
-            for (recordId, sub) in self.subscriptions where !sub.watchedPeers.isEmpty {
-                sub.watchedPeers.removeAll()
-                self.refreshWatchedReadStates(recordId: recordId)
-            }
-            return
-        }
-
-        for (recordId, sub) in self.subscriptions {
-            let matchingItems: [DeliveredItem]
-            if let exact = itemsByAccount[sub.account.id.int64] {
-                matchingItems = exact
-            } else if self.subscriptions.count == 1, let fallback = itemsByAccount[0] {
-                matchingItems = fallback
-            } else {
-                matchingItems = []
-            }
-
-            if matchingItems.isEmpty {
-                if !sub.watchedPeers.isEmpty {
-                    sub.watchedPeers.removeAll()
-                    self.refreshWatchedReadStates(recordId: recordId)
-                }
-                continue
-            }
-
-            let disp = (sub.account.postbox.transaction { transaction -> ([String], Set<PeerId>) in
-                var toRemove: [String] = []
-                var remainingPeers = Set<PeerId>()
-                for item in matchingItems {
-                    let peerId = PeerId(item.peerIdValue)
-                    let readState = transaction.getCombinedPeerReadState(peerId)
-                    var isRead = false
-                    if let readState {
-                        if readState.count == 0 {
-                            isRead = true
-                        } else {
-                            for (stateNs, state) in readState.states where stateNs == item.namespace {
-                                switch state {
-                                case let .idBased(maxIncomingReadId, _, _, _, _):
-                                    if item.id <= maxIncomingReadId {
-                                        isRead = true
-                                    }
-                                case let .indexBased(maxIncomingReadIndex, _, _, _):
-                                    if item.id <= maxIncomingReadIndex.id.id {
-                                        isRead = true
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        isRead = true
-                    }
-
-                    if isRead {
-                        toRemove.append(item.identifier)
-                    } else {
-                        remainingPeers.insert(peerId)
-                    }
-                }
-                return (toRemove, remainingPeers)
-            }
-            |> deliverOnMainQueue).start(next: { [weak self] toRemove, remainingPeers in
-                if !toRemove.isEmpty {
-                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: toRemove)
-                }
-                guard let self, let currentSub = self.subscriptions[recordId] else {
-                    return
-                }
-                if currentSub.watchedPeers != remainingPeers {
-                    currentSub.watchedPeers = remainingPeers
-                    self.refreshWatchedReadStates(recordId: recordId)
-                }
-            })
-            self.reconcileDisposables.add(disp)
-        }
-    }
-
-    private func totalUnreadBadgeCount() -> Int {
-        var total: Int32 = 0
-        for sub in self.subscriptions.values {
-            total += max(0, sub.unreadCount)
-        }
-        return Int(total)
-    }
-
-    private func syncAppIconBadge() {
-        let count = self.totalUnreadBadgeCount()
-        if #available(iOS 16.0, *) {
-            UNUserNotificationCenter.current().setBadgeCount(count, withCompletionHandler: nil)
-        }
-    }
-
-    private func recipientAccountSuffix(for recordId: AccountRecordId) -> String {
-        guard self.subscriptions.count > 1,
-              let name = self.subscriptions[recordId]?.displayName,
-              !name.isEmpty else {
-            return ""
-        }
-        return " → \(name)"
-    }
-
-    private func shouldPlaySound(for peerId: PeerId) -> Bool {
-        let now = CFAbsoluteTimeGetCurrent()
-        if let last = self.lastSoundTimeByPeer[peerId], (now - last) < 3.0 {
-            return false
-        }
-        self.lastSoundTimeByPeer[peerId] = now
-        return true
-    }
-
-    private func handleIncomingMessages(
-        recordId: AccountRecordId,
-        account: Account,
-        messageList: [([Message], PeerGroupId, Bool, MessageHistoryThreadData?)]
-    ) {
-        guard UIApplication.shared.applicationState != .active else {
-            return
-        }
-
-        for (messages, _, notify, threadData) in messageList {
-            guard notify,
-                  let message = messages.first,
-                  let peer = message.peers[message.id.peerId] else {
-                continue
-            }
-
-            if GGNotificationFilter.inAppDecision(message: message, accountId: account.id) == .disabled {
-                continue
-            }
-
-            let isMuted = message.attributes.contains(where: { attribute in
-                if let attr = attribute as? NotificationInfoMessageAttribute {
-                    return attr.flags.contains(.muted)
-                }
-                return false
-            })
-            if isMuted {
-                continue
-            }
-
-            if message.id.peerId == account.peerId && !message.flags.contains(.WasScheduled) {
-                continue
-            }
-            if let forwardInfo = message.forwardInfo, forwardInfo.flags.contains(.isImported) {
-                continue
-            }
-            var skipAction = false
-            for media in message.media {
-                if let action = media as? TelegramMediaAction {
-                    if case .messageAutoremoveTimeoutUpdated = action.action {
-                        skipAction = true
-                    } else if case .conferenceCall = action.action {
-                        skipAction = true
-                    }
-                }
-            }
-            if skipAction {
-                continue
-            }
-
-            let isSilentMode = GGNotificationFilter.inAppDecision(message: message, accountId: account.id) == .silent
-            let hideContent = self.isAppLocked || GGContentPrivacyHooks.hidesContent(accountId: account.id, peerId: message.id.peerId)
-            let identifier = "m\(message.id.peerId.toInt64()):\(message.id.namespace):\(message.id.id)"
-
-            var userInfo: [AnyHashable: Any] = [
-                "peerId": message.id.peerId.toInt64(),
-                "accountId": account.id.int64,
-                "messageId.namespace": message.id.namespace,
-                "messageId.id": message.id.id
-            ]
-            if let _ = threadData, let threadId = message.threadId {
-                userInfo["threadId"] = threadId
-            }
-
-            let categoryId = self.categoryIdentifier(for: peer)
-            let playSound = !isSilentMode && self.shouldPlaySound(for: message.id.peerId)
-            let badgeCount = max(1, self.totalUnreadBadgeCount())
-
-            if hideContent {
-                let content = UNMutableNotificationContent()
-                content.title = "Ghostgram" + self.recipientAccountSuffix(for: recordId)
-                content.body = "Новое сообщение"
-                content.sound = playSound ? .default : nil
-                content.badge = NSNumber(value: badgeCount)
-                content.threadIdentifier = "\(message.id.peerId.toInt64())"
-                content.categoryIdentifier = "unknown"
-                content.userInfo = userInfo
-                let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-                UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
-                self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)
-                continue
-            }
-
-            var baseTitle = EnginePeer(peer).compactDisplayTitle
-            if baseTitle.isEmpty {
-                baseTitle = "Ghostgram"
-            }
-            if let threadTitle = threadData?.info.title, !threadTitle.isEmpty {
-                baseTitle = "\(baseTitle) · \(threadTitle)"
-            }
-            let displayTitle = baseTitle + self.recipientAccountSuffix(for: recordId)
-
-            var subtitle = ""
-            if let author = message.author, author.id != peer.id {
-                subtitle = EnginePeer(author).compactDisplayTitle
-            }
-
-            let bodyText = self.formatMessageBody(message)
-            let photoMedia = message.media.first(where: { $0 is TelegramMediaImage }) as? TelegramMediaImage
-
-            self.resolveAvatarPngData(account: account, peer: peer) { [weak self] avatarData in
-                guard let self else {
-                    return
-                }
-                let deliver: (UNNotificationAttachment?) -> Void = { attachment in
-                    let content = UNMutableNotificationContent()
-                    content.title = displayTitle
-                    if !subtitle.isEmpty {
-                        content.subtitle = subtitle
-                    }
-                    content.body = bodyText
-                    content.sound = playSound ? .default : nil
-                    content.badge = NSNumber(value: badgeCount)
-                    content.threadIdentifier = "\(message.id.peerId.toInt64())"
-                    content.categoryIdentifier = categoryId
-                    content.userInfo = userInfo
-                    if let attachment {
-                        content.attachments = [attachment]
-                    }
-
-                    let finalContent = self.applyCommunicationIntent(
-                        content: content,
-                        peerId: message.id.peerId,
-                        donatedName: baseTitle,
-                        displayedName: displayTitle,
-                        body: bodyText,
-                        avatarPngData: avatarData
-                    )
-                    let req = UNNotificationRequest(identifier: identifier, content: finalContent, trigger: nil)
-                    UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
-                    self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)
-                }
-
-                if let photoMedia {
-                    self.resolvePhotoAttachment(account: account, message: message, image: photoMedia, completion: deliver)
-                } else {
-                    deliver(nil)
-                }
-            }
-        }
-    }
-
-    private func handleIncomingReactions(
-        recordId: AccountRecordId,
-        account: Account,
-        reactions: [(reactionAuthor: Peer, reaction: MessageReaction.Reaction, message: Message, timestamp: Int32)]
-    ) {
-        guard UIApplication.shared.applicationState != .active else {
-            return
-        }
-
-        for item in reactions {
-            if item.reactionAuthor.id == account.peerId {
-                continue
-            }
-            let message = item.message
-            guard let chatPeer = message.peers[message.id.peerId] else {
-                continue
-            }
-            if GGNotificationFilter.inAppDecision(message: message, accountId: account.id) == .disabled {
-                continue
-            }
-
-            let emoji: String
-            switch item.reaction {
-            case let .builtin(value):
-                emoji = value
-            case .custom:
-                emoji = "✨"
-            case .stars:
-                emoji = "⭐️"
-            }
-
-            let hideContent = self.isAppLocked || GGContentPrivacyHooks.hidesContent(accountId: account.id, peerId: message.id.peerId)
-            let identifier = "r\(message.id.peerId.toInt64()):\(message.id.id):\(item.reactionAuthor.id.toInt64())"
-            let userInfo: [AnyHashable: Any] = [
-                "peerId": message.id.peerId.toInt64(),
-                "accountId": account.id.int64,
-                "messageId.namespace": message.id.namespace,
-                "messageId.id": message.id.id
-            ]
-            let playSound = self.shouldPlaySound(for: message.id.peerId)
-
-            if hideContent {
-                let content = UNMutableNotificationContent()
-                content.title = "Ghostgram" + self.recipientAccountSuffix(for: recordId)
-                content.body = "Новая реакция"
-                content.sound = playSound ? .default : nil
-                content.threadIdentifier = "\(message.id.peerId.toInt64())"
-                content.categoryIdentifier = "t"
-                content.userInfo = userInfo
-                let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-                UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
-                self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)
-                continue
-            }
-
-            let authorName = EnginePeer(item.reactionAuthor).compactDisplayTitle
-            let chatTitle = EnginePeer(chatPeer).compactDisplayTitle
-            let baseTitle = (chatPeer.id == item.reactionAuthor.id || chatTitle.isEmpty) ? authorName : chatTitle
-            let displayTitle = (baseTitle.isEmpty ? "Ghostgram" : baseTitle) + self.recipientAccountSuffix(for: recordId)
-
-            let snippet: String
-            if !message.text.isEmpty {
-                let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.count > 48 {
-                    snippet = String(trimmed.prefix(48)) + "…"
-                } else {
-                    snippet = trimmed
-                }
-            } else {
-                snippet = self.formatMessageBody(message)
-            }
-
-            let bodyText: String
-            if chatPeer.id == item.reactionAuthor.id {
-                bodyText = "\(emoji) отреагировал(а) на «\(snippet)»"
-            } else {
-                bodyText = "\(authorName): \(emoji) на «\(snippet)»"
-            }
-
-            self.resolveAvatarPngData(account: account, peer: item.reactionAuthor) { [weak self] avatarData in
-                guard let self else {
-                    return
-                }
-                let content = UNMutableNotificationContent()
-                content.title = displayTitle
-                content.body = bodyText
-                content.sound = playSound ? .default : nil
-                content.threadIdentifier = "\(message.id.peerId.toInt64())"
-                content.categoryIdentifier = "t"
-                content.userInfo = userInfo
-
-                let finalContent = self.applyCommunicationIntent(
-                    content: content,
-                    peerId: item.reactionAuthor.id,
-                    donatedName: baseTitle,
-                    displayedName: displayTitle,
-                    body: bodyText,
-                    avatarPngData: avatarData
-                )
-                let req = UNNotificationRequest(identifier: identifier, content: finalContent, trigger: nil)
-                UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
-                self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)
-            }
-        }
-    }
-
-    private func categoryIdentifier(for peer: Peer) -> String {
-        if let channel = peer as? TelegramChannel {
-            if case .broadcast = channel.info {
-                return "c"
-            }
-            return "gr"
-        }
-        if peer is TelegramGroup {
-            return "gr"
-        }
-        return "r"
-    }
-
-    private func formatDuration(_ seconds: Int) -> String {
-        let clamped = max(0, seconds)
-        let mins = clamped / 60
-        let secs = clamped % 60
-        return String(format: "%d:%02d", mins, secs)
-    }
-
-    private func formatMessageBody(_ message: Message) -> String {
-        let caption = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let media = message.media.first else {
-            return caption.isEmpty ? "Новое сообщение" : caption
-        }
-
-        if media is TelegramMediaImage {
-            return caption.isEmpty ? "📷 Фото" : "📷 \(caption)"
-        }
-        if let file = media as? TelegramMediaFile {
-            if file.isVoice {
-                var dur = 0
-                for attr in file.attributes {
-                    if case let .Audio(_, duration, _, _, _) = attr {
-                        dur = duration
-                        break
-                    }
-                }
-                return dur > 0 ? "🎤 Голосовое сообщение (\(self.formatDuration(dur)))" : "🎤 Голосовое сообщение"
-            }
-            if file.isInstantVideo {
-                var dur = 0
-                for attr in file.attributes {
-                    if case let .Video(duration, _, _, _, _, _) = attr {
-                        dur = Int(duration.rounded())
-                        break
-                    }
-                }
-                return dur > 0 ? "🎥 Видеосообщение (\(self.formatDuration(dur)))" : "🎥 Видеосообщение"
-            }
-            if file.isSticker {
-                var emoji = ""
-                for attr in file.attributes {
-                    if case let .Sticker(displayText, _, _) = attr {
-                        emoji = displayText
-                        break
-                    }
-                }
-                return emoji.isEmpty ? "🎨 Стикер" : "\(emoji) Стикер"
-            }
-            if file.isAnimated {
-                return caption.isEmpty ? "GIF" : "GIF · \(caption)"
-            }
-            if file.isVideo {
-                return caption.isEmpty ? "🎥 Видео" : "🎥 \(caption)"
-            }
-            if file.isMusic {
-                var title: String?
-                for attr in file.attributes {
-                    if case let .Audio(_, _, audioTitle, _, _) = attr {
-                        title = audioTitle
-                        break
-                    }
-                }
-                let label = (title?.isEmpty == false) ? title! : (file.fileName ?? "Аудио")
-                return caption.isEmpty ? "🎵 \(label)" : "🎵 \(label) · \(caption)"
-            }
-            let fileLabel = file.fileName ?? "Файл"
-            return caption.isEmpty ? "📎 \(fileLabel)" : "📎 \(caption)"
-        }
-        if media is TelegramMediaMap {
-            return "📍 Геолокация"
-        }
-        if media is TelegramMediaContact {
-            return "👤 Контакт"
-        }
-        if let poll = media as? TelegramMediaPoll {
-            return "📊 \(poll.text)"
-        }
-        return caption.isEmpty ? "Новое сообщение" : caption
-    }
-
-    private func applyCommunicationIntent(
-        content: UNMutableNotificationContent,
-        peerId: PeerId,
-        donatedName: String,
-        displayedName: String,
-        body: String,
-        avatarPngData: Data?
-    ) -> UNNotificationContent {
-        guard #available(iOS 15.0, *) else {
-            return content
-        }
-        let senderImage: INImage? = avatarPngData.map { INImage(imageData: $0) }
-
-        func buildIntent(name: String) -> INSendMessageIntent {
-            var components = PersonNameComponents()
-            components.nickname = name
-            let senderPerson = INPerson(
-                personHandle: INPersonHandle(value: "\(peerId.toInt64())", type: .unknown),
-                nameComponents: components,
-                displayName: name,
-                image: senderImage,
-                contactIdentifier: nil,
-                customIdentifier: "\(peerId.toInt64())",
-                isMe: false,
-                suggestionType: .none
-            )
-            let mePerson = INPerson(
-                personHandle: INPersonHandle(value: "0", type: .unknown),
-                nameComponents: nil,
-                displayName: nil,
-                image: nil,
-                contactIdentifier: nil,
-                customIdentifier: nil,
-                isMe: true,
-                suggestionType: .none
-            )
-            let intent = INSendMessageIntent(
-                recipients: [mePerson],
-                outgoingMessageType: .outgoingMessageText,
-                content: body,
-                speakableGroupName: INSpeakableString(spokenPhrase: name),
-                conversationIdentifier: "\(peerId.toInt64())",
-                serviceName: nil,
-                sender: senderPerson,
-                attachments: nil
-            )
-            if let senderImage {
-                intent.setImage(senderImage, forParameterNamed: \.sender)
-            }
-            return intent
-        }
-
-        let donatedIntent = buildIntent(name: donatedName)
-        let interaction = INInteraction(intent: donatedIntent, response: nil)
-        interaction.direction = .incoming
-        interaction.donate(completion: nil)
-
-        let displayedIntent = (displayedName == donatedName) ? donatedIntent : buildIntent(name: displayedName)
-        if let updated = try? content.updating(from: displayedIntent) {
-            return updated
-        }
-        return content
-    }
-
-    private func resolveAvatarPngData(account: Account, peer: Peer, completion: @escaping (Data?) -> Void) {
-        if let cached = self.avatarCache[peer.id] {
-            completion(cached)
-            return
-        }
-
-        let mediaBox = account.postbox.mediaBox
-        if let rep = smallestImageRepresentation(peer.profileImageRepresentations) {
-            if let path = mediaBox.completedResourcePath(rep.resource),
-               let pngData = self.renderCircularAvatar(fromFilePath: path) {
-                self.storeCachedAvatar(pngData, for: peer.id)
-                completion(pngData)
-                return
-            }
-
-            if let peerRef = PeerReference(peer) {
-                let fetchDisp = fetchedMediaResource(
-                    mediaBox: mediaBox,
-                    userLocation: .other,
-                    userContentType: .avatar,
-                    reference: .avatar(peer: peerRef, resource: rep.resource),
-                    statsCategory: .generic
-                ).start()
-
-                let dataDisp = MetaDisposable()
-                let fallbackLetters = peer.displayLetters
-                let peerId = peer.id
-
-                dataDisp.set((mediaBox.resourceData(rep.resource)
-                |> filter { $0.complete }
-                |> take(1)
-                |> map { Optional($0.path) }
-                |> timeout(1.4, queue: .mainQueue(), alternate: .single(nil))
-                |> deliverOnMainQueue).start(next: { [weak self] path in
-                    fetchDisp.dispose()
-                    guard let self else {
-                        completion(nil)
-                        return
-                    }
-                    if let path, let pngData = self.renderCircularAvatar(fromFilePath: path) {
-                        self.storeCachedAvatar(pngData, for: peerId)
-                        completion(pngData)
-                    } else {
-                        completion(self.renderInitialsAvatar(letters: fallbackLetters, peerId: peerId))
-                    }
-                }))
-                self.pendingFetchDisposables.add(dataDisp)
-                return
-            }
-        }
-
-        completion(self.renderInitialsAvatar(letters: peer.displayLetters, peerId: peer.id))
-    }
-
-    private func resolvePhotoAttachment(
-        account: Account,
-        message: Message,
-        image: TelegramMediaImage,
-        completion: @escaping (UNNotificationAttachment?) -> Void
-    ) {
-        let sorted = image.representations.sorted { $0.dimensions.width < $1.dimensions.width }
-        let chosen = sorted.first(where: { $0.dimensions.width >= 320 }) ?? largestImageRepresentation(image.representations) ?? smallestImageRepresentation(image.representations)
-        guard let rep = chosen else {
-            completion(nil)
-            return
-        }
-
-        let mediaBox = account.postbox.mediaBox
-        if let path = mediaBox.completedResourcePath(rep.resource) {
-            completion(self.makeImageAttachment(fromFilePath: path))
-            return
-        }
-
-        let fetchDisp = fetchedMediaResource(
-            mediaBox: mediaBox,
-            userLocation: .peer(message.id.peerId),
-            userContentType: .image,
-            reference: .media(media: .message(message: MessageReference(message), media: image), resource: rep.resource),
-            statsCategory: .image
-        ).start()
-
-        let dataDisp = MetaDisposable()
-        dataDisp.set((mediaBox.resourceData(rep.resource)
-        |> filter { $0.complete }
-        |> take(1)
-        |> map { Optional($0.path) }
-        |> timeout(1.2, queue: .mainQueue(), alternate: .single(nil))
-        |> deliverOnMainQueue).start(next: { [weak self] path in
-            fetchDisp.dispose()
-            guard let self, let path else {
-                completion(nil)
-                return
-            }
-            completion(self.makeImageAttachment(fromFilePath: path))
-        }))
-        self.pendingFetchDisposables.add(dataDisp)
-    }
-
-    private func makeImageAttachment(fromFilePath path: String) -> UNNotificationAttachment? {
-        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("gg-notif-attachments", isDirectory: true)
-        let _ = try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        let dst = tmpDir.appendingPathComponent("\(UUID().uuidString).jpg")
-        do {
-            try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: dst)
-            return try UNNotificationAttachment(identifier: "img", url: dst, options: nil)
-        } catch {
-            let _ = try? FileManager.default.removeItem(at: dst)
-            return nil
-        }
-    }
-
-    private func storeCachedAvatar(_ data: Data, for peerId: PeerId) {
-        if self.avatarCache.count >= 250 {
-            self.avatarCache.removeAll(keepingCapacity: true)
-        }
-        self.avatarCache[peerId] = data
-    }
-
-    private func renderCircularAvatar(fromFilePath path: String) -> Data? {
-        guard let image = UIImage(contentsOfFile: path) else {
-            return nil
-        }
-        let size = CGSize(width: 128.0, height: 128.0)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        let rendered = renderer.image { ctx in
-            let rect = CGRect(origin: .zero, size: size)
-            ctx.cgContext.addEllipse(in: rect)
-            ctx.cgContext.clip()
-            let scale = max(size.width / max(1.0, image.size.width), size.height / max(1.0, image.size.height))
-            let drawSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-            let drawOrigin = CGPoint(x: (size.width - drawSize.width) * 0.5, y: (size.height - drawSize.height) * 0.5)
-            image.draw(in: CGRect(origin: drawOrigin, size: drawSize))
-        }
-        return rendered.pngData()
-    }
-
-    private func renderInitialsAvatar(letters: [String], peerId: PeerId) -> Data? {
-        let palette: [(UIColor, UIColor)] = [
-            (UIColor(red: 1.00, green: 0.53, blue: 0.37, alpha: 1.0), UIColor(red: 0.90, green: 0.32, blue: 0.31, alpha: 1.0)),
-            (UIColor(red: 1.00, green: 0.72, blue: 0.32, alpha: 1.0), UIColor(red: 0.95, green: 0.49, blue: 0.21, alpha: 1.0)),
-            (UIColor(red: 0.67, green: 0.53, blue: 0.98, alpha: 1.0), UIColor(red: 0.48, green: 0.37, blue: 0.91, alpha: 1.0)),
-            (UIColor(red: 0.46, green: 0.85, blue: 0.49, alpha: 1.0), UIColor(red: 0.25, green: 0.68, blue: 0.35, alpha: 1.0)),
-            (UIColor(red: 0.36, green: 0.82, blue: 0.89, alpha: 1.0), UIColor(red: 0.20, green: 0.63, blue: 0.82, alpha: 1.0)),
-            (UIColor(red: 0.38, green: 0.68, blue: 0.98, alpha: 1.0), UIColor(red: 0.22, green: 0.48, blue: 0.91, alpha: 1.0)),
-            (UIColor(red: 0.98, green: 0.51, blue: 0.70, alpha: 1.0), UIColor(red: 0.86, green: 0.31, blue: 0.54, alpha: 1.0))
-        ]
-        let idx = Int(abs(peerId.id._internalGetInt64Value()) % Int64(palette.count))
-        let colors = palette[idx]
-        let text = letters.prefix(2).joined().uppercased()
-
-        let size = CGSize(width: 128.0, height: 128.0)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        let rendered = renderer.image { ctx in
-            let rect = CGRect(origin: .zero, size: size)
-            ctx.cgContext.addEllipse(in: rect)
-            ctx.cgContext.clip()
-            let cgColors = [colors.0.cgColor, colors.1.cgColor] as CFArray
-            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cgColors, locations: [0.0, 1.0]) {
-                ctx.cgContext.drawLinearGradient(
-                    gradient,
-                    start: CGPoint(x: size.width * 0.5, y: 0.0),
-                    end: CGPoint(x: size.width * 0.5, y: size.height),
-                    options: []
-                )
-            }
-            if !text.isEmpty {
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 52.0, weight: .semibold),
-                    .foregroundColor: UIColor.white
-                ]
-                let nsText = text as NSString
-                let textSize = nsText.size(withAttributes: attrs)
-                let drawRect = CGRect(
-                    x: (size.width - textSize.width) * 0.5,
-                    y: (size.height - textSize.height) * 0.5,
-                    width: textSize.width,
-                    height: textSize.height
-                )
-                nsText.draw(in: drawRect, withAttributes: attrs)
-            }
-        }
-        return rendered.pngData()
-    }
-}
-"""
+# 3) Write GGSideloadNotifications.swift and GGFullSettingsBackup.swift into submodules/TelegramUI/Sources/
+gg_notif_swift = 'import Foundation\nimport UIKit\nimport Intents\nimport UserNotifications\nimport SwiftSignalKit\nimport Postbox\nimport TelegramCore\nimport TelegramUIPreferences\nimport AccountContext\nimport AppLock\nimport GGFeaturesShared\n\nfinal class GGSideloadBackgroundNotifier: @unchecked Sendable {\n    private struct DeliveredItem: Sendable {\n        let identifier: String\n        let peerIdValue: Int64\n        let namespace: Int32\n        let id: Int32\n    }\n\n    private final class AccountSubscription {\n        let account: Account\n        let messagesDisposable: Disposable\n        let reactionsDisposable: Disposable\n        let badgeDisposable: Disposable\n        let nameDisposable: Disposable\n        let readMessagesDisposable: Disposable\n        let watchedReadStatesDisposable = MetaDisposable()\n        var watchedPeers: Set<PeerId> = []\n        var unreadCount: Int32 = 0\n        var displayName: String = ""\n\n        init(\n            account: Account,\n            messagesDisposable: Disposable,\n            reactionsDisposable: Disposable,\n            badgeDisposable: Disposable,\n            nameDisposable: Disposable,\n            readMessagesDisposable: Disposable\n        ) {\n            self.account = account\n            self.messagesDisposable = messagesDisposable\n            self.reactionsDisposable = reactionsDisposable\n            self.badgeDisposable = badgeDisposable\n            self.nameDisposable = nameDisposable\n            self.readMessagesDisposable = readMessagesDisposable\n        }\n\n        func dispose() {\n            self.messagesDisposable.dispose()\n            self.reactionsDisposable.dispose()\n            self.badgeDisposable.dispose()\n            self.nameDisposable.dispose()\n            self.readMessagesDisposable.dispose()\n            self.watchedReadStatesDisposable.dispose()\n        }\n    }\n\n    private weak var sharedContext: SharedAccountContextImpl?\n    private let accountsDisposable = MetaDisposable()\n    private let lockStateDisposable = MetaDisposable()\n    private let pendingFetchDisposables = DisposableSet()\n    private let reconcileDisposables = DisposableSet()\n    private var reconcileTimer: SwiftSignalKit.Timer?\n\n    private var subscriptions: [AccountRecordId: AccountSubscription] = [:]\n    private var isAppLocked: Bool = false\n    private var hasDeliveredNotifications: Bool = true\n    private var lastSyncedBadgeCount: Int = -1\n    private var avatarCache: [PeerId: Data] = [:]\n    private var lastSoundTimeByPeer: [PeerId: CFAbsoluteTime] = [:]\n\n    init(sharedContext: SharedAccountContextImpl, appLockContext: AppLockContextImpl) {\n        self.sharedContext = sharedContext\n\n        guard getenv("GG_SIDELOAD_FALLBACK") != nil else {\n            return\n        }\n\n        self.lockStateDisposable.set((appLockContext.isPasscodeLocked\n        |> deliverOnMainQueue).start(next: { [weak self] locked in\n            self?.isAppLocked = locked\n        }))\n\n        self.accountsDisposable.set((sharedContext.activeAccountContexts\n        |> deliverOnMainQueue).start(next: { [weak self] _, accounts, _ in\n            guard let self else {\n                return\n            }\n            let activeIds = Set(accounts.map { $0.0 })\n            for existingId in Array(self.subscriptions.keys) where !activeIds.contains(existingId) {\n                self.subscriptions[existingId]?.dispose()\n                self.subscriptions.removeValue(forKey: existingId)\n            }\n            for (recordId, accountContext, _) in accounts where self.subscriptions[recordId] == nil {\n                self.subscribe(recordId: recordId, account: accountContext.account)\n            }\n        }))\n    }\n\n    deinit {\n        self.reconcileTimer?.invalidate()\n        self.accountsDisposable.dispose()\n        self.lockStateDisposable.dispose()\n        self.pendingFetchDisposables.dispose()\n        self.reconcileDisposables.dispose()\n        for sub in self.subscriptions.values {\n            sub.dispose()\n        }\n    }\n\n    private func subscribe(recordId: AccountRecordId, account: Account) {\n        let engine = TelegramEngine(account: account)\n\n        let messagesDisposable = (account.stateManager.notificationMessages\n        |> deliverOnMainQueue).start(next: { [weak self] messageList in\n            guard let self else {\n                return\n            }\n            self.handleIncomingMessages(recordId: recordId, account: account, messageList: messageList)\n        })\n\n        let reactionsDisposable = (account.stateManager.reactionNotifications\n        |> deliverOnMainQueue).start(next: { [weak self] reactions in\n            guard let self else {\n                return\n            }\n            self.handleIncomingReactions(recordId: recordId, account: account, reactions: reactions)\n        })\n\n        let badgeDisposable: Disposable\n        if let sharedContext = self.sharedContext {\n            badgeDisposable = (renderedTotalUnreadCount(accountManager: sharedContext.accountManager, engine: engine)\n            |> deliverOnMainQueue).start(next: { [weak self] count, _ in\n                guard let self else {\n                    return\n                }\n                self.subscriptions[recordId]?.unreadCount = count\n                self.syncAppIconBadge()\n                if self.hasDeliveredNotifications {\n                    self.scheduleReconcileDeliveredNotifications()\n                }\n            })\n        } else {\n            badgeDisposable = EmptyDisposable\n        }\n\n        let nameDisposable = (engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: account.peerId))\n        |> deliverOnMainQueue).start(next: { [weak self] peer in\n            guard let self, let peer else {\n                return\n            }\n            self.subscriptions[recordId]?.displayName = peer.compactDisplayTitle\n        })\n\n        let readMessagesDisposable = (account.stateManager.appliedIncomingReadMessages\n        |> deliverOnMainQueue).start(next: { [weak self] _ in\n            guard let self, self.hasDeliveredNotifications else {\n                return\n            }\n            self.scheduleReconcileDeliveredNotifications()\n        })\n\n        self.subscriptions[recordId] = AccountSubscription(\n            account: account,\n            messagesDisposable: messagesDisposable,\n            reactionsDisposable: reactionsDisposable,\n            badgeDisposable: badgeDisposable,\n            nameDisposable: nameDisposable,\n            readMessagesDisposable: readMessagesDisposable\n        )\n        self.scheduleReconcileDeliveredNotifications()\n    }\n\n    private func trackNotifiedPeer(recordId: AccountRecordId, peerId: PeerId) {\n        self.hasDeliveredNotifications = true\n        guard let sub = self.subscriptions[recordId] else {\n            return\n        }\n        if sub.watchedPeers.insert(peerId).inserted {\n            self.refreshWatchedReadStates(recordId: recordId)\n        }\n    }\n\n    private func refreshWatchedReadStates(recordId: AccountRecordId) {\n        guard let sub = self.subscriptions[recordId] else {\n            return\n        }\n        if sub.watchedPeers.isEmpty {\n            sub.watchedReadStatesDisposable.set(nil)\n            return\n        }\n        let keys = sub.watchedPeers.map { PostboxViewKey.combinedReadState(peerId: $0, handleThreads: true) }\n        sub.watchedReadStatesDisposable.set((sub.account.postbox.combinedView(keys: keys)\n        |> deliverOnMainQueue).start(next: { [weak self] _ in\n            self?.scheduleReconcileDeliveredNotifications()\n        }))\n    }\n\n    private func scheduleReconcileDeliveredNotifications() {\n        self.reconcileTimer?.invalidate()\n        let timer = SwiftSignalKit.Timer(timeout: 0.6, repeat: false, completion: { [weak self] in\n            self?.reconcileDeliveredNotifications()\n        }, queue: Queue.mainQueue())\n        self.reconcileTimer = timer\n        timer.start()\n    }\n\n    private func reconcileDeliveredNotifications() {\n        self.reconcileTimer = nil\n        UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] notifications in\n            var itemsByAccount: [Int64: [DeliveredItem]] = [:]\n            for n in notifications {\n                let info = n.request.content.userInfo\n                guard let peerIdNum = info["peerId"] as? NSNumber,\n                      let nsNum = info["messageId.namespace"] as? NSNumber,\n                      let idNum = info["messageId.id"] as? NSNumber else {\n                    continue\n                }\n                let accountIdVal = (info["accountId"] as? NSNumber)?.int64Value ?? 0\n                let item = DeliveredItem(\n                    identifier: n.request.identifier,\n                    peerIdValue: peerIdNum.int64Value,\n                    namespace: nsNum.int32Value,\n                    id: idNum.int32Value\n                )\n                itemsByAccount[accountIdVal, default: []].append(item)\n            }\n            Queue.mainQueue().async {\n                guard let self else {\n                    return\n                }\n                self.reconcileDeliveredItems(itemsByAccount: itemsByAccount)\n            }\n        }\n    }\n\n    private func reconcileDeliveredItems(itemsByAccount: [Int64: [DeliveredItem]]) {\n        if itemsByAccount.isEmpty {\n            self.hasDeliveredNotifications = false\n            for (recordId, sub) in self.subscriptions where !sub.watchedPeers.isEmpty {\n                sub.watchedPeers.removeAll()\n                self.refreshWatchedReadStates(recordId: recordId)\n            }\n            return\n        }\n\n        for (recordId, sub) in self.subscriptions {\n            let matchingItems: [DeliveredItem]\n            if let exact = itemsByAccount[sub.account.id.int64] {\n                matchingItems = exact\n            } else if self.subscriptions.count == 1, let fallback = itemsByAccount[0] {\n                matchingItems = fallback\n            } else {\n                matchingItems = []\n            }\n\n            if matchingItems.isEmpty {\n                if !sub.watchedPeers.isEmpty {\n                    sub.watchedPeers.removeAll()\n                    self.refreshWatchedReadStates(recordId: recordId)\n                }\n                continue\n            }\n\n            let disp = (sub.account.postbox.transaction { transaction -> ([String], Set<PeerId>) in\n                var toRemove: [String] = []\n                var remainingPeers = Set<PeerId>()\n                for item in matchingItems {\n                    let peerId = PeerId(item.peerIdValue)\n                    let readState = transaction.getCombinedPeerReadState(peerId)\n                    var isRead = false\n                    if let readState {\n                        if readState.count == 0 {\n                            isRead = true\n                        } else {\n                            for (stateNs, state) in readState.states where stateNs == item.namespace {\n                                switch state {\n                                case let .idBased(maxIncomingReadId, _, _, _, _):\n                                    if item.id <= maxIncomingReadId {\n                                        isRead = true\n                                    }\n                                case let .indexBased(maxIncomingReadIndex, _, _, _):\n                                    if item.id <= maxIncomingReadIndex.id.id {\n                                        isRead = true\n                                    }\n                                }\n                            }\n                        }\n                    } else {\n                        isRead = true\n                    }\n\n                    if isRead {\n                        toRemove.append(item.identifier)\n                    } else {\n                        remainingPeers.insert(peerId)\n                    }\n                }\n                return (toRemove, remainingPeers)\n            }\n            |> deliverOnMainQueue).start(next: { [weak self] toRemove, remainingPeers in\n                if !toRemove.isEmpty {\n                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: toRemove)\n                }\n                guard let self, let currentSub = self.subscriptions[recordId] else {\n                    return\n                }\n                if currentSub.watchedPeers != remainingPeers {\n                    currentSub.watchedPeers = remainingPeers\n                    self.refreshWatchedReadStates(recordId: recordId)\n                }\n                let anyRemaining = self.subscriptions.values.contains(where: { !$0.watchedPeers.isEmpty })\n                if !anyRemaining {\n                    self.hasDeliveredNotifications = false\n                }\n            })\n            self.reconcileDisposables.add(disp)\n        }\n    }\n\n    private func totalUnreadBadgeCount() -> Int {\n        var total: Int32 = 0\n        for sub in self.subscriptions.values {\n            total += max(0, sub.unreadCount)\n        }\n        return Int(total)\n    }\n\n    private func syncAppIconBadge() {\n        let count = self.totalUnreadBadgeCount()\n        guard count != self.lastSyncedBadgeCount else {\n            return\n        }\n        self.lastSyncedBadgeCount = count\n        if #available(iOS 16.0, *) {\n            UNUserNotificationCenter.current().setBadgeCount(count, withCompletionHandler: nil)\n        }\n    }\n\n    private func recipientAccountSuffix(for recordId: AccountRecordId) -> String {\n        guard self.subscriptions.count > 1,\n              let name = self.subscriptions[recordId]?.displayName,\n              !name.isEmpty else {\n            return ""\n        }\n        return " → \\(name)"\n    }\n\n    private func shouldPlaySound(for peerId: PeerId) -> Bool {\n        let now = CFAbsoluteTimeGetCurrent()\n        if let last = self.lastSoundTimeByPeer[peerId], (now - last) < 3.0 {\n            return false\n        }\n        self.lastSoundTimeByPeer[peerId] = now\n        return true\n    }\n\n    private func handleIncomingMessages(\n        recordId: AccountRecordId,\n        account: Account,\n        messageList: [([Message], PeerGroupId, Bool, MessageHistoryThreadData?)]\n    ) {\n        guard UIApplication.shared.applicationState != .active else {\n            return\n        }\n\n        for (messages, _, notify, threadData) in messageList {\n            guard notify,\n                  let message = messages.first,\n                  let peer = message.peers[message.id.peerId] else {\n                continue\n            }\n\n            if GGNotificationFilter.inAppDecision(message: message, accountId: account.id) == .disabled {\n                continue\n            }\n\n            let isMuted = message.attributes.contains(where: { attribute in\n                if let attr = attribute as? NotificationInfoMessageAttribute {\n                    return attr.flags.contains(.muted)\n                }\n                return false\n            })\n            if isMuted {\n                continue\n            }\n\n            if message.id.peerId == account.peerId && !message.flags.contains(.WasScheduled) {\n                continue\n            }\n            if let forwardInfo = message.forwardInfo, forwardInfo.flags.contains(.isImported) {\n                continue\n            }\n            var skipAction = false\n            for media in message.media {\n                if let action = media as? TelegramMediaAction {\n                    if case .messageAutoremoveTimeoutUpdated = action.action {\n                        skipAction = true\n                    } else if case .conferenceCall = action.action {\n                        skipAction = true\n                    }\n                }\n            }\n            if skipAction {\n                continue\n            }\n\n            let isSilentMode = GGNotificationFilter.inAppDecision(message: message, accountId: account.id) == .silent\n            let hideContent = self.isAppLocked || GGContentPrivacyHooks.hidesContent(accountId: account.id, peerId: message.id.peerId)\n            let identifier = "m\\(message.id.peerId.toInt64()):\\(message.id.namespace):\\(message.id.id)"\n\n            var userInfo: [AnyHashable: Any] = [\n                "peerId": message.id.peerId.toInt64(),\n                "accountId": account.id.int64,\n                "messageId.namespace": message.id.namespace,\n                "messageId.id": message.id.id\n            ]\n            if let _ = threadData, let threadId = message.threadId {\n                userInfo["threadId"] = threadId\n            }\n\n            let categoryId = self.categoryIdentifier(for: peer)\n            let playSound = !isSilentMode && self.shouldPlaySound(for: message.id.peerId)\n            let badgeCount = max(1, self.totalUnreadBadgeCount())\n\n            if hideContent {\n                let content = UNMutableNotificationContent()\n                content.title = "Ghostgram" + self.recipientAccountSuffix(for: recordId)\n                content.body = "Новое сообщение"\n                content.sound = playSound ? .default : nil\n                content.badge = NSNumber(value: badgeCount)\n                content.threadIdentifier = "\\(message.id.peerId.toInt64())"\n                content.categoryIdentifier = "unknown"\n                content.userInfo = userInfo\n                let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)\n                UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)\n                self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)\n                continue\n            }\n\n            var baseTitle = EnginePeer(peer).compactDisplayTitle\n            if baseTitle.isEmpty {\n                baseTitle = "Ghostgram"\n            }\n            if let threadTitle = threadData?.info.title, !threadTitle.isEmpty {\n                baseTitle = "\\(baseTitle) · \\(threadTitle)"\n            }\n            let displayTitle = baseTitle + self.recipientAccountSuffix(for: recordId)\n\n            var subtitle = ""\n            if let author = message.author, author.id != peer.id {\n                subtitle = EnginePeer(author).compactDisplayTitle\n            }\n\n            let bodyText = self.formatMessageBody(message)\n            let photoMedia = message.media.first(where: { $0 is TelegramMediaImage }) as? TelegramMediaImage\n\n            self.resolveAvatarPngData(account: account, peer: peer) { [weak self] avatarData in\n                guard let self else {\n                    return\n                }\n                let deliver: (UNNotificationAttachment?) -> Void = { attachment in\n                    let content = UNMutableNotificationContent()\n                    content.title = displayTitle\n                    if !subtitle.isEmpty {\n                        content.subtitle = subtitle\n                    }\n                    content.body = bodyText\n                    content.sound = playSound ? .default : nil\n                    content.badge = NSNumber(value: badgeCount)\n                    content.threadIdentifier = "\\(message.id.peerId.toInt64())"\n                    content.categoryIdentifier = categoryId\n                    content.userInfo = userInfo\n                    if let attachment {\n                        content.attachments = [attachment]\n                    }\n\n                    let finalContent = self.applyCommunicationIntent(\n                        content: content,\n                        peerId: message.id.peerId,\n                        donatedName: baseTitle,\n                        displayedName: displayTitle,\n                        body: bodyText,\n                        avatarPngData: avatarData\n                    )\n                    let req = UNNotificationRequest(identifier: identifier, content: finalContent, trigger: nil)\n                    UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)\n                    self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)\n                }\n\n                if let photoMedia {\n                    self.resolvePhotoAttachment(account: account, message: message, image: photoMedia, completion: deliver)\n                } else {\n                    deliver(nil)\n                }\n            }\n        }\n    }\n\n    private func handleIncomingReactions(\n        recordId: AccountRecordId,\n        account: Account,\n        reactions: [(reactionAuthor: Peer, reaction: MessageReaction.Reaction, message: Message, timestamp: Int32)]\n    ) {\n        guard UIApplication.shared.applicationState != .active else {\n            return\n        }\n\n        for item in reactions {\n            if item.reactionAuthor.id == account.peerId {\n                continue\n            }\n            let message = item.message\n            guard let chatPeer = message.peers[message.id.peerId] else {\n                continue\n            }\n            if GGNotificationFilter.inAppDecision(message: message, accountId: account.id) == .disabled {\n                continue\n            }\n\n            let emoji: String\n            switch item.reaction {\n            case let .builtin(value):\n                emoji = value\n            case .custom:\n                emoji = "✨"\n            case .stars:\n                emoji = "⭐️"\n            }\n\n            let hideContent = self.isAppLocked || GGContentPrivacyHooks.hidesContent(accountId: account.id, peerId: message.id.peerId)\n            let identifier = "r\\(message.id.peerId.toInt64()):\\(message.id.id):\\(item.reactionAuthor.id.toInt64())"\n            let userInfo: [AnyHashable: Any] = [\n                "peerId": message.id.peerId.toInt64(),\n                "accountId": account.id.int64,\n                "messageId.namespace": message.id.namespace,\n                "messageId.id": message.id.id\n            ]\n            let playSound = self.shouldPlaySound(for: message.id.peerId)\n\n            if hideContent {\n                let content = UNMutableNotificationContent()\n                content.title = "Ghostgram" + self.recipientAccountSuffix(for: recordId)\n                content.body = "Новая реакция"\n                content.sound = playSound ? .default : nil\n                content.threadIdentifier = "\\(message.id.peerId.toInt64())"\n                content.categoryIdentifier = "t"\n                content.userInfo = userInfo\n                let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)\n                UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)\n                self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)\n                continue\n            }\n\n            let authorName = EnginePeer(item.reactionAuthor).compactDisplayTitle\n            let chatTitle = EnginePeer(chatPeer).compactDisplayTitle\n            let baseTitle = (chatPeer.id == item.reactionAuthor.id || chatTitle.isEmpty) ? authorName : chatTitle\n            let displayTitle = (baseTitle.isEmpty ? "Ghostgram" : baseTitle) + self.recipientAccountSuffix(for: recordId)\n\n            let snippet: String\n            if !message.text.isEmpty {\n                let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)\n                if trimmed.count > 48 {\n                    snippet = String(trimmed.prefix(48)) + "…"\n                } else {\n                    snippet = trimmed\n                }\n            } else {\n                snippet = self.formatMessageBody(message)\n            }\n\n            let bodyText: String\n            if chatPeer.id == item.reactionAuthor.id {\n                bodyText = "\\(emoji) отреагировал(а) на «\\(snippet)»"\n            } else {\n                bodyText = "\\(authorName): \\(emoji) на «\\(snippet)»"\n            }\n\n            self.resolveAvatarPngData(account: account, peer: item.reactionAuthor) { [weak self] avatarData in\n                guard let self else {\n                    return\n                }\n                let content = UNMutableNotificationContent()\n                content.title = displayTitle\n                content.body = bodyText\n                content.sound = playSound ? .default : nil\n                content.threadIdentifier = "\\(message.id.peerId.toInt64())"\n                content.categoryIdentifier = "t"\n                content.userInfo = userInfo\n\n                let finalContent = self.applyCommunicationIntent(\n                    content: content,\n                    peerId: item.reactionAuthor.id,\n                    donatedName: baseTitle,\n                    displayedName: displayTitle,\n                    body: bodyText,\n                    avatarPngData: avatarData\n                )\n                let req = UNNotificationRequest(identifier: identifier, content: finalContent, trigger: nil)\n                UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)\n                self.trackNotifiedPeer(recordId: recordId, peerId: message.id.peerId)\n            }\n        }\n    }\n\n    private func categoryIdentifier(for peer: Peer) -> String {\n        if let channel = peer as? TelegramChannel {\n            if case .broadcast = channel.info {\n                return "c"\n            }\n            return "gr"\n        }\n        if peer is TelegramGroup {\n            return "gr"\n        }\n        return "r"\n    }\n\n    private func formatDuration(_ seconds: Int) -> String {\n        let clamped = max(0, seconds)\n        let mins = clamped / 60\n        let secs = clamped % 60\n        return String(format: "%d:%02d", mins, secs)\n    }\n\n    private func formatMessageBody(_ message: Message) -> String {\n        let caption = message.text.trimmingCharacters(in: .whitespacesAndNewlines)\n        guard let media = message.media.first else {\n            return caption.isEmpty ? "Новое сообщение" : caption\n        }\n\n        if media is TelegramMediaImage {\n            return caption.isEmpty ? "📷 Фото" : "📷 \\(caption)"\n        }\n        if let file = media as? TelegramMediaFile {\n            if file.isVoice {\n                var dur = 0\n                for attr in file.attributes {\n                    if case let .Audio(_, duration, _, _, _) = attr {\n                        dur = duration\n                        break\n                    }\n                }\n                return dur > 0 ? "🎤 Голосовое сообщение (\\(self.formatDuration(dur)))" : "🎤 Голосовое сообщение"\n            }\n            if file.isInstantVideo {\n                var dur = 0\n                for attr in file.attributes {\n                    if case let .Video(duration, _, _, _, _, _) = attr {\n                        dur = Int(duration.rounded())\n                        break\n                    }\n                }\n                return dur > 0 ? "🎥 Видеосообщение (\\(self.formatDuration(dur)))" : "🎥 Видеосообщение"\n            }\n            if file.isSticker {\n                var emoji = ""\n                for attr in file.attributes {\n                    if case let .Sticker(displayText, _, _) = attr {\n                        emoji = displayText\n                        break\n                    }\n                }\n                return emoji.isEmpty ? "🎨 Стикер" : "\\(emoji) Стикер"\n            }\n            if file.isAnimated {\n                return caption.isEmpty ? "GIF" : "GIF · \\(caption)"\n            }\n            if file.isVideo {\n                return caption.isEmpty ? "🎥 Видео" : "🎥 \\(caption)"\n            }\n            if file.isMusic {\n                var title: String?\n                for attr in file.attributes {\n                    if case let .Audio(_, _, audioTitle, _, _) = attr {\n                        title = audioTitle\n                        break\n                    }\n                }\n                let label = (title?.isEmpty == false) ? title! : (file.fileName ?? "Аудио")\n                return caption.isEmpty ? "🎵 \\(label)" : "🎵 \\(label) · \\(caption)"\n            }\n            let fileLabel = file.fileName ?? "Файл"\n            return caption.isEmpty ? "📎 \\(fileLabel)" : "📎 \\(caption)"\n        }\n        if media is TelegramMediaMap {\n            return "📍 Геолокация"\n        }\n        if media is TelegramMediaContact {\n            return "👤 Контакт"\n        }\n        if let poll = media as? TelegramMediaPoll {\n            return "📊 \\(poll.text)"\n        }\n        return caption.isEmpty ? "Новое сообщение" : caption\n    }\n\n    private func applyCommunicationIntent(\n        content: UNMutableNotificationContent,\n        peerId: PeerId,\n        donatedName: String,\n        displayedName: String,\n        body: String,\n        avatarPngData: Data?\n    ) -> UNNotificationContent {\n        guard #available(iOS 15.0, *) else {\n            return content\n        }\n        let senderImage: INImage? = avatarPngData.map { INImage(imageData: $0) }\n\n        func buildIntent(name: String) -> INSendMessageIntent {\n            var components = PersonNameComponents()\n            components.nickname = name\n            let senderPerson = INPerson(\n                personHandle: INPersonHandle(value: "\\(peerId.toInt64())", type: .unknown),\n                nameComponents: components,\n                displayName: name,\n                image: senderImage,\n                contactIdentifier: nil,\n                customIdentifier: "\\(peerId.toInt64())",\n                isMe: false,\n                suggestionType: .none\n            )\n            let mePerson = INPerson(\n                personHandle: INPersonHandle(value: "0", type: .unknown),\n                nameComponents: nil,\n                displayName: nil,\n                image: nil,\n                contactIdentifier: nil,\n                customIdentifier: nil,\n                isMe: true,\n                suggestionType: .none\n            )\n            let intent = INSendMessageIntent(\n                recipients: [mePerson],\n                outgoingMessageType: .outgoingMessageText,\n                content: body,\n                speakableGroupName: INSpeakableString(spokenPhrase: name),\n                conversationIdentifier: "\\(peerId.toInt64())",\n                serviceName: nil,\n                sender: senderPerson,\n                attachments: nil\n            )\n            if let senderImage {\n                intent.setImage(senderImage, forParameterNamed: \\.sender)\n            }\n            return intent\n        }\n\n        let donatedIntent = buildIntent(name: donatedName)\n        let interaction = INInteraction(intent: donatedIntent, response: nil)\n        interaction.direction = .incoming\n        interaction.donate(completion: nil)\n\n        let displayedIntent = (displayedName == donatedName) ? donatedIntent : buildIntent(name: displayedName)\n        if let updated = try? content.updating(from: displayedIntent) {\n            return updated\n        }\n        return content\n    }\n\n    private func resolveAvatarPngData(account: Account, peer: Peer, completion: @escaping (Data?) -> Void) {\n        if let cached = self.avatarCache[peer.id] {\n            completion(cached)\n            return\n        }\n\n        let mediaBox = account.postbox.mediaBox\n        if let rep = smallestImageRepresentation(peer.profileImageRepresentations) {\n            if let path = mediaBox.completedResourcePath(rep.resource),\n               let pngData = self.renderCircularAvatar(fromFilePath: path) {\n                self.storeCachedAvatar(pngData, for: peer.id)\n                completion(pngData)\n                return\n            }\n\n            if let peerRef = PeerReference(peer) {\n                let fetchDisp = fetchedMediaResource(\n                    mediaBox: mediaBox,\n                    userLocation: .other,\n                    userContentType: .avatar,\n                    reference: .avatar(peer: peerRef, resource: rep.resource),\n                    statsCategory: .generic\n                ).start()\n\n                let dataDisp = MetaDisposable()\n                let fallbackLetters = peer.displayLetters\n                let peerId = peer.id\n\n                dataDisp.set((mediaBox.resourceData(rep.resource)\n                |> filter { $0.complete }\n                |> take(1)\n                |> map { Optional($0.path) }\n                |> timeout(1.4, queue: .mainQueue(), alternate: .single(nil))\n                |> deliverOnMainQueue).start(next: { [weak self] path in\n                    fetchDisp.dispose()\n                    guard let self else {\n                        completion(nil)\n                        return\n                    }\n                    if let path, let pngData = self.renderCircularAvatar(fromFilePath: path) {\n                        self.storeCachedAvatar(pngData, for: peerId)\n                        completion(pngData)\n                    } else {\n                        completion(self.renderInitialsAvatar(letters: fallbackLetters, peerId: peerId))\n                    }\n                }))\n                self.pendingFetchDisposables.add(dataDisp)\n                return\n            }\n        }\n\n        completion(self.renderInitialsAvatar(letters: peer.displayLetters, peerId: peer.id))\n    }\n\n    private func resolvePhotoAttachment(\n        account: Account,\n        message: Message,\n        image: TelegramMediaImage,\n        completion: @escaping (UNNotificationAttachment?) -> Void\n    ) {\n        let sorted = image.representations.sorted { $0.dimensions.width < $1.dimensions.width }\n        let chosen = sorted.first(where: { $0.dimensions.width >= 320 }) ?? largestImageRepresentation(image.representations) ?? smallestImageRepresentation(image.representations)\n        guard let rep = chosen else {\n            completion(nil)\n            return\n        }\n\n        let mediaBox = account.postbox.mediaBox\n        if let path = mediaBox.completedResourcePath(rep.resource) {\n            completion(self.makeImageAttachment(fromFilePath: path))\n            return\n        }\n\n        let fetchDisp = fetchedMediaResource(\n            mediaBox: mediaBox,\n            userLocation: .peer(message.id.peerId),\n            userContentType: .image,\n            reference: .media(media: .message(message: MessageReference(message), media: image), resource: rep.resource),\n            statsCategory: .image\n        ).start()\n\n        let dataDisp = MetaDisposable()\n        dataDisp.set((mediaBox.resourceData(rep.resource)\n        |> filter { $0.complete }\n        |> take(1)\n        |> map { Optional($0.path) }\n        |> timeout(1.2, queue: .mainQueue(), alternate: .single(nil))\n        |> deliverOnMainQueue).start(next: { [weak self] path in\n            fetchDisp.dispose()\n            guard let self, let path else {\n                completion(nil)\n                return\n            }\n            completion(self.makeImageAttachment(fromFilePath: path))\n        }))\n        self.pendingFetchDisposables.add(dataDisp)\n    }\n\n    private func makeImageAttachment(fromFilePath path: String) -> UNNotificationAttachment? {\n        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)\n            .appendingPathComponent("gg-notif-attachments", isDirectory: true)\n        let _ = try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)\n        let dst = tmpDir.appendingPathComponent("\\(UUID().uuidString).jpg")\n        do {\n            try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: dst)\n            return try UNNotificationAttachment(identifier: "img", url: dst, options: nil)\n        } catch {\n            let _ = try? FileManager.default.removeItem(at: dst)\n            return nil\n        }\n    }\n\n    private func storeCachedAvatar(_ data: Data, for peerId: PeerId) {\n        if self.avatarCache.count >= 250 {\n            self.avatarCache.removeAll(keepingCapacity: true)\n        }\n        self.avatarCache[peerId] = data\n    }\n\n    private func renderCircularAvatar(fromFilePath path: String) -> Data? {\n        guard let image = UIImage(contentsOfFile: path) else {\n            return nil\n        }\n        let size = CGSize(width: 128.0, height: 128.0)\n        let renderer = UIGraphicsImageRenderer(size: size)\n        let rendered = renderer.image { ctx in\n            let rect = CGRect(origin: .zero, size: size)\n            ctx.cgContext.addEllipse(in: rect)\n            ctx.cgContext.clip()\n            let scale = max(size.width / max(1.0, image.size.width), size.height / max(1.0, image.size.height))\n            let drawSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)\n            let drawOrigin = CGPoint(x: (size.width - drawSize.width) * 0.5, y: (size.height - drawSize.height) * 0.5)\n            image.draw(in: CGRect(origin: drawOrigin, size: drawSize))\n        }\n        return rendered.pngData()\n    }\n\n    private func renderInitialsAvatar(letters: [String], peerId: PeerId) -> Data? {\n        let palette: [(UIColor, UIColor)] = [\n            (UIColor(red: 1.00, green: 0.53, blue: 0.37, alpha: 1.0), UIColor(red: 0.90, green: 0.32, blue: 0.31, alpha: 1.0)),\n            (UIColor(red: 1.00, green: 0.72, blue: 0.32, alpha: 1.0), UIColor(red: 0.95, green: 0.49, blue: 0.21, alpha: 1.0)),\n            (UIColor(red: 0.67, green: 0.53, blue: 0.98, alpha: 1.0), UIColor(red: 0.48, green: 0.37, blue: 0.91, alpha: 1.0)),\n            (UIColor(red: 0.46, green: 0.85, blue: 0.49, alpha: 1.0), UIColor(red: 0.25, green: 0.68, blue: 0.35, alpha: 1.0)),\n            (UIColor(red: 0.36, green: 0.82, blue: 0.89, alpha: 1.0), UIColor(red: 0.20, green: 0.63, blue: 0.82, alpha: 1.0)),\n            (UIColor(red: 0.38, green: 0.68, blue: 0.98, alpha: 1.0), UIColor(red: 0.22, green: 0.48, blue: 0.91, alpha: 1.0)),\n            (UIColor(red: 0.98, green: 0.51, blue: 0.70, alpha: 1.0), UIColor(red: 0.86, green: 0.31, blue: 0.54, alpha: 1.0))\n        ]\n        let idx = Int(abs(peerId.id._internalGetInt64Value()) % Int64(palette.count))\n        let colors = palette[idx]\n        let text = letters.prefix(2).joined().uppercased()\n\n        let size = CGSize(width: 128.0, height: 128.0)\n        let renderer = UIGraphicsImageRenderer(size: size)\n        let rendered = renderer.image { ctx in\n            let rect = CGRect(origin: .zero, size: size)\n            ctx.cgContext.addEllipse(in: rect)\n            ctx.cgContext.clip()\n            let cgColors = [colors.0.cgColor, colors.1.cgColor] as CFArray\n            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cgColors, locations: [0.0, 1.0]) {\n                ctx.cgContext.drawLinearGradient(\n                    gradient,\n                    start: CGPoint(x: size.width * 0.5, y: 0.0),\n                    end: CGPoint(x: size.width * 0.5, y: size.height),\n                    options: []\n                )\n            }\n            if !text.isEmpty {\n                let attrs: [NSAttributedString.Key: Any] = [\n                    .font: UIFont.systemFont(ofSize: 52.0, weight: .semibold),\n                    .foregroundColor: UIColor.white\n                ]\n                let nsText = text as NSString\n                let textSize = nsText.size(withAttributes: attrs)\n                let drawRect = CGRect(\n                    x: (size.width - textSize.width) * 0.5,\n                    y: (size.height - textSize.height) * 0.5,\n                    width: textSize.width,\n                    height: textSize.height\n                )\n                nsText.draw(in: drawRect, withAttributes: attrs)\n            }\n        }\n        return rendered.pngData()\n    }\n}\n'
 with open("submodules/TelegramUI/Sources/GGSideloadNotifications.swift", "w", encoding="utf-8") as f:
     f.write(gg_notif_swift)
-print("Created submodules/TelegramUI/Sources/GGSideloadNotifications.swift.")
+print("Synced submodules/TelegramUI/Sources/GGSideloadNotifications.swift.")
+
+gg_backup_swift = 'import Foundation\nimport SwiftSignalKit\nimport Postbox\nimport TelegramCore\nimport TelegramUIPreferences\nimport AccountContext\nimport GGCore\nimport GGSettingsUI\n\n/// Full Telegram + custom appearance assets backup/restore engine wired into `GGSettingsUIEnvironment`.\n/// Never exports session auth keys, passcodes, or wallet secrets.\nenum GGFullSettingsBackup {\n    private struct KeySpec {\n        let name: String\n        let key: ValueBoxKey\n        let category: String\n    }\n\n    private static let maxSingleAssetBytes = 12 * 1024 * 1024\n    private static let maxTotalAssetsBytes = 20 * 1024 * 1024\n\n    private static func sharedDataSpecs(includeProxies: Bool) -> [KeySpec] {\n        var specs: [KeySpec] = [\n            // Language\n            KeySpec(name: "localizationSettings", key: SharedDataKeys.localizationSettings, category: "language"),\n            // Theme & Appearance\n            KeySpec(name: "presentationThemeSettings", key: ApplicationSpecificSharedDataKeys.presentationThemeSettings, category: "appearance"),\n            KeySpec(name: "themeSettings", key: SharedDataKeys.themeSettings, category: "appearance"),\n            KeySpec(name: "wallapersState", key: SharedDataKeys.wallapersState, category: "appearance"),\n            KeySpec(name: "instantPagePresentationSettings", key: ApplicationSpecificSharedDataKeys.instantPagePresentationSettings, category: "appearance"),\n            // Notifications\n            KeySpec(name: "inAppNotificationSettings", key: ApplicationSpecificSharedDataKeys.inAppNotificationSettings, category: "notifications"),\n            // Media, Auto-Download & Cache\n            KeySpec(name: "automaticMediaDownloadSettings", key: ApplicationSpecificSharedDataKeys.automaticMediaDownloadSettings, category: "media"),\n            KeySpec(name: "autodownloadSettings", key: SharedDataKeys.autodownloadSettings, category: "media"),\n            KeySpec(name: "cacheStorageSettings", key: SharedDataKeys.cacheStorageSettings, category: "media"),\n            KeySpec(name: "mediaDisplaySettings", key: ApplicationSpecificSharedDataKeys.mediaDisplaySettings, category: "media"),\n            KeySpec(name: "mediaInputSettings", key: ApplicationSpecificSharedDataKeys.mediaInputSettings, category: "media"),\n            KeySpec(name: "musicPlaybackSettings", key: ApplicationSpecificSharedDataKeys.musicPlaybackSettings, category: "media"),\n            KeySpec(name: "generatedMediaStoreSettings", key: ApplicationSpecificSharedDataKeys.generatedMediaStoreSettings, category: "media"),\n            // Chats, Stickers, Translation, Browser, Calls & UI\n            KeySpec(name: "chatSettings", key: ApplicationSpecificSharedDataKeys.chatSettings, category: "chats"),\n            KeySpec(name: "stickerSettings", key: ApplicationSpecificSharedDataKeys.stickerSettings, category: "chats"),\n            KeySpec(name: "translationSettings", key: ApplicationSpecificSharedDataKeys.translationSettings, category: "chats"),\n            KeySpec(name: "webBrowserSettings", key: ApplicationSpecificSharedDataKeys.webBrowserSettings, category: "chats"),\n            KeySpec(name: "voiceCallSettings", key: ApplicationSpecificSharedDataKeys.voiceCallSettings, category: "chats"),\n            KeySpec(name: "callListSettings", key: ApplicationSpecificSharedDataKeys.callListSettings, category: "chats"),\n            KeySpec(name: "contactSynchronizationSettings", key: ApplicationSpecificSharedDataKeys.contactSynchronizationSettings, category: "chats"),\n            KeySpec(name: "experimentalUISettings", key: ApplicationSpecificSharedDataKeys.experimentalUISettings, category: "chats"),\n            KeySpec(name: "speechRecognitionSettings", key: ApplicationSpecificSharedDataKeys.speechRecognitionSettings, category: "chats"),\n            KeySpec(name: "newsFeedSettings", key: ApplicationSpecificSharedDataKeys.newsFeedSettings, category: "chats")\n        ]\n        if includeProxies {\n            specs.append(KeySpec(name: "proxySettings", key: SharedDataKeys.proxySettings, category: "proxy"))\n        }\n        return specs\n    }\n\n    private static let accountPreferenceSpecs: [KeySpec] = [\n        KeySpec(name: "globalNotifications", key: PreferencesKeys.globalNotifications, category: "notifications"),\n        KeySpec(name: "contactsSettings", key: PreferencesKeys.contactsSettings, category: "chats"),\n        KeySpec(name: "contentSettings", key: PreferencesKeys.contentSettings, category: "chats"),\n        KeySpec(name: "secretChatSettings", key: PreferencesKeys.secretChatSettings, category: "chats"),\n        KeySpec(name: "chatArchiveSettings", key: ApplicationSpecificPreferencesKeys.chatArchiveSettings, category: "chats"),\n        KeySpec(name: "chatListFilterSettings", key: ApplicationSpecificPreferencesKeys.chatListFilterSettings, category: "chats"),\n        KeySpec(name: "mediaAutoSaveSettings", key: ApplicationSpecificPreferencesKeys.mediaAutoSaveSettings, category: "media"),\n        KeySpec(name: "widgetSettings", key: ApplicationSpecificPreferencesKeys.widgetSettings, category: "chats")\n    ]\n\n    static func register() {\n        GGSettingsUIEnvironment.shared.exportTelegramBackup = { context, includeProxies, completion in\n            GGFullSettingsBackup.export(context: context, includeProxies: includeProxies, completion: completion)\n        }\n        GGSettingsUIEnvironment.shared.previewTelegramBackup = { backup in\n            return GGFullSettingsBackup.preview(backup: backup)\n        }\n        GGSettingsUIEnvironment.shared.applyTelegramBackup = { context, backup, completion in\n            GGFullSettingsBackup.apply(context: context, backup: backup, completion: completion)\n        }\n    }\n\n    private static func export(context: AccountContext, includeProxies: Bool, completion: @escaping ([String: Any]) -> Void) {\n        let sharedSpecs = GGFullSettingsBackup.sharedDataSpecs(includeProxies: includeProxies)\n        let prefSpecs = GGFullSettingsBackup.accountPreferenceSpecs\n\n        let sharedSignal = context.sharedContext.accountManager.transaction { transaction -> [String: String] in\n            var result: [String: String] = [:]\n            for spec in sharedSpecs {\n                if let entry = transaction.getSharedData(spec.key), !entry.data.isEmpty {\n                    result[spec.name] = entry.data.base64EncodedString()\n                }\n            }\n            return result\n        }\n\n        let accountPrefsSignal = context.account.postbox.transaction { transaction -> [String: String] in\n            var result: [String: String] = [:]\n            for spec in prefSpecs {\n                if let entry = transaction.getPreferencesEntry(key: spec.key), !entry.data.isEmpty {\n                    result[spec.name] = entry.data.base64EncodedString()\n                }\n            }\n            return result\n        }\n\n        let _ = (combineLatest(sharedSignal, accountPrefsSignal)\n        |> deliverOn(Queue.concurrentDefaultQueue())).start(next: { sharedDict, prefsDict in\n            let assets = GGFullSettingsBackup.exportCustomAssets()\n            var payload: [String: Any] = [\n                "version": 2,\n                "includeProxies": includeProxies,\n                "sharedData": sharedDict,\n                "accountPreferences": prefsDict\n            ]\n            if !assets.isEmpty {\n                payload["customAssets"] = assets\n            }\n            Queue.mainQueue().async {\n                completion(payload)\n            }\n        })\n    }\n\n    private static func preview(backup: [String: Any]) -> [GGTelegramBackupCategorySummary] {\n        let isRu = GGLocalization.shared.languageCode == "ru"\n        let sharedDict = backup["sharedData"] as? [String: String] ?? [:]\n        let prefsDict = backup["accountPreferences"] as? [String: String] ?? [:]\n        let assets = backup["customAssets"] as? [[String: String]] ?? []\n\n        var categoryCounts: [String: Int] = [:]\n        for spec in GGFullSettingsBackup.sharedDataSpecs(includeProxies: true) {\n            if let encoded = sharedDict[spec.name], !encoded.isEmpty {\n                categoryCounts[spec.category, default: 0] += 1\n            }\n        }\n        for spec in GGFullSettingsBackup.accountPreferenceSpecs {\n            if let encoded = prefsDict[spec.name], !encoded.isEmpty {\n                categoryCounts[spec.category, default: 0] += 1\n            }\n        }\n\n        let order: [(String, String, String)] = [\n            ("language", "Язык Telegram", "Telegram Language"),\n            ("appearance", "Тема и обои Telegram", "Themes & Wallpapers"),\n            ("notifications", "Уведомления Telegram", "Notifications"),\n            ("media", "Медиа, автозагрузка и кэш", "Media, Auto-Download & Cache"),\n            ("chats", "Чаты, стикеры, звонки и UI", "Chats, Stickers, Calls & UI"),\n            ("proxy", "Прокси (MTProto / SOCKS5)", "Proxy Settings")\n        ]\n\n        var summaries: [GGTelegramBackupCategorySummary] = []\n        for (cat, ruTitle, enTitle) in order {\n            if let count = categoryCounts[cat], count > 0 {\n                let title = isRu ? ruTitle : enTitle\n                let detail = isRu ? "Разделов: \\(count)" : "Entries: \\(count)"\n                summaries.append(GGTelegramBackupCategorySummary(title: title, detail: detail))\n            }\n        }\n\n        if !assets.isEmpty {\n            let title = isRu ? "Шрифты и фоны Ghostgram" : "Custom Fonts & Backgrounds"\n            let detail = isRu ? "Файлов: \\(assets.count)" : "Files: \\(assets.count)"\n            summaries.append(GGTelegramBackupCategorySummary(title: title, detail: detail))\n        }\n        return summaries\n    }\n\n    private static func apply(context: AccountContext, backup: [String: Any], completion: @escaping (Bool) -> Void) {\n        let sharedDict = backup["sharedData"] as? [String: String] ?? [:]\n        let prefsDict = backup["accountPreferences"] as? [String: String] ?? [:]\n        let assets = backup["customAssets"] as? [[String: String]] ?? []\n\n        let sharedSpecs = GGFullSettingsBackup.sharedDataSpecs(includeProxies: true)\n        let prefSpecs = GGFullSettingsBackup.accountPreferenceSpecs\n\n        var decodedShared: [(ValueBoxKey, Data)] = []\n        for spec in sharedSpecs {\n            if let encoded = sharedDict[spec.name], let data = Data(base64Encoded: encoded), !data.isEmpty {\n                decodedShared.append((spec.key, data))\n            }\n        }\n\n        var decodedPrefs: [(ValueBoxKey, Data)] = []\n        for spec in prefSpecs {\n            if let encoded = prefsDict[spec.name], let data = Data(base64Encoded: encoded), !data.isEmpty {\n                decodedPrefs.append((spec.key, data))\n            }\n        }\n\n        let sharedSignal: Signal<Void, NoError>\n        if decodedShared.isEmpty {\n            sharedSignal = .single(Void())\n        } else {\n            sharedSignal = context.sharedContext.accountManager.transaction { transaction -> Void in\n                for (key, data) in decodedShared {\n                    transaction.updateSharedData(key, { _ in\n                        return PreferencesEntry(data: data)\n                    })\n                }\n            }\n        }\n\n        let prefsSignal: Signal<Void, NoError>\n        if decodedPrefs.isEmpty {\n            prefsSignal = .single(Void())\n        } else {\n            prefsSignal = context.account.postbox.transaction { transaction -> Void in\n                for (key, data) in decodedPrefs {\n                    transaction.setPreferencesEntry(key: key, value: PreferencesEntry(data: data))\n                }\n            }\n        }\n\n        let _ = (combineLatest(sharedSignal, prefsSignal)\n        |> deliverOn(Queue.concurrentDefaultQueue())).start(next: { _, _ in\n            if !assets.isEmpty {\n                GGFullSettingsBackup.importCustomAssets(assets)\n            }\n            Queue.mainQueue().async {\n                completion(true)\n            }\n        })\n    }\n\n    private static func appearanceBaseDirectory() -> URL? {\n        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {\n            return nil\n        }\n        return base.appendingPathComponent("ghostgram/appearance", isDirectory: true)\n    }\n\n    private static func exportCustomAssets() -> [[String: String]] {\n        guard let baseDir = GGFullSettingsBackup.appearanceBaseDirectory() else {\n            return []\n        }\n        let fm = FileManager.default\n        let candidateSubpaths: [(subdir: String, allowedExts: Set<String>)] = [\n            ("userFonts", ["ttf", "otf", "ttc", "woff", "woff2"]),\n            ("", ["mp4", "mov", "jpg", "jpeg", "png", "webp"])\n        ]\n\n        var results: [[String: String]] = []\n        var totalBytes = 0\n\n        for (subdir, allowedExts) in candidateSubpaths {\n            let dir = subdir.isEmpty ? baseDir : baseDir.appendingPathComponent(subdir, isDirectory: true)\n            guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else {\n                continue\n            }\n            for name in names.sorted() {\n                if name.hasPrefix(".") || name.hasPrefix("import-") {\n                    continue\n                }\n                let url = dir.appendingPathComponent(name)\n                var isDir: ObjCBool = false\n                guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {\n                    continue\n                }\n                let ext = url.pathExtension.lowercased()\n                guard allowedExts.contains(ext) else {\n                    continue\n                }\n                let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0\n                if size <= 0 || size > GGFullSettingsBackup.maxSingleAssetBytes {\n                    continue\n                }\n                if totalBytes + size > GGFullSettingsBackup.maxTotalAssetsBytes {\n                    continue\n                }\n                guard let data = try? Data(contentsOf: url) else {\n                    continue\n                }\n                totalBytes += data.count\n                let relPath = subdir.isEmpty ? name : "\\(subdir)/\\(name)"\n                results.append([\n                    "path": relPath,\n                    "data": data.base64EncodedString()\n                ])\n            }\n        }\n        return results\n    }\n\n    private static func importCustomAssets(_ assets: [[String: String]]) {\n        guard let baseDir = GGFullSettingsBackup.appearanceBaseDirectory() else {\n            return\n        }\n        let fm = FileManager.default\n        for item in assets {\n            guard let relPath = item["path"],\n                  let encoded = item["data"],\n                  !relPath.isEmpty,\n                  !relPath.contains(".."),\n                  !relPath.hasPrefix("/"),\n                  let data = Data(base64Encoded: encoded),\n                  data.count <= GGFullSettingsBackup.maxSingleAssetBytes else {\n                continue\n            }\n            let targetURL = baseDir.appendingPathComponent(relPath)\n            let parentDir = targetURL.deletingLastPathComponent()\n            try? fm.createDirectory(at: parentDir, withIntermediateDirectories: true)\n            try? data.write(to: targetURL, options: .atomic)\n        }\n    }\n}\n'
+with open("submodules/TelegramUI/Sources/GGFullSettingsBackup.swift", "w", encoding="utf-8") as f:
+    f.write(gg_backup_swift)
+print("Synced submodules/TelegramUI/Sources/GGFullSettingsBackup.swift.")
 
 for allowlist in (
     "submodules/Postbox/AllowedImporters.txt",
     "submodules/Postbox/AllowedPostboxAccess.txt",
 ):
-    entry = "submodules/TelegramUI/Sources/GGSideloadNotifications.swift"
     with open(allowlist, "r", encoding="utf-8") as f:
-        lines = f.read().splitlines()
-    if entry not in lines:
-        lines.append(entry)
-        lines = sorted(lines)
+        lines = [l for l in f.read().splitlines() if l.strip()]
+    changed = False
+    for entry in (
+        "submodules/TelegramUI/Sources/GGSideloadNotifications.swift",
+        "submodules/TelegramUI/Sources/GGFullSettingsBackup.swift",
+    ):
+        if entry not in lines:
+            lines.append(entry)
+            changed = True
+    if changed:
+        lines = sorted(set(lines))
         with open(allowlist, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
-        print(f"Added {entry} to {allowlist}.")
+        print(f"Updated {allowlist}.")
 
 # 4a) AppDelegate.swift: wire GGSideloadBackgroundNotifier + guard ALL registerForRemoteNotifications sites
 app_del_path = "submodules/TelegramUI/Sources/AppDelegate.swift"
@@ -1076,7 +156,7 @@ replace_once(
     "sideload push registration (authorized)",
 )
 
-# 4b) SharedWakeupManager.swift: resilient silent audio keep-alive (interruption + reset + critical battery)
+# 4b) SharedWakeupManager.swift: battery-optimized 60s silent audio keep-alive + LPM<=15% pause + session deactivation
 wakeup_path = "submodules/TelegramUI/Sources/SharedWakeupManager.swift"
 replace_once(
     wakeup_path,
@@ -1104,6 +184,11 @@ replace_once(
             }
         }
         @objc func handlePowerStateChange(_ notification: Notification) {
+            Queue.mainQueue().async { [weak self] in
+                self?.owner?.ggUpdateSideloadKeepAlive()
+            }
+        }
+        @objc func handleBatteryLevelChange(_ notification: Notification) {
             Queue.mainQueue().async { [weak self] in
                 self?.owner?.ggUpdateSideloadKeepAlive()
             }
@@ -1163,6 +248,9 @@ keep_alive_helper = r"""    private func ggShouldKeepSideloadAlive() -> Bool {
         guard self.ggKeepAliveBridge == nil else {
             return
         }
+        if !UIDevice.current.isBatteryMonitoringEnabled {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+        }
         let bridge = GGKeepAliveObserverBridge(owner: self)
         self.ggKeepAliveBridge = bridge
         NotificationCenter.default.addObserver(
@@ -1183,6 +271,45 @@ keep_alive_helper = r"""    private func ggShouldKeepSideloadAlive() -> Bool {
             name: NSNotification.Name.NSProcessInfoPowerStateDidChange,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            bridge,
+            selector: #selector(GGKeepAliveObserverBridge.handleBatteryLevelChange(_:)),
+            name: UIDevice.batteryLevelDidChangeNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            bridge,
+            selector: #selector(GGKeepAliveObserverBridge.handleBatteryLevelChange(_:)),
+            name: UIDevice.batteryStateDidChangeNotification,
+            object: nil
+        )
+    }
+
+    private func ggBuildSilentWavData(durationSeconds: Int) -> Data {
+        let sampleRate: UInt32 = 8000
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+        let dataSize: UInt32 = byteRate * UInt32(max(1, durationSeconds))
+        let chunkSize: UInt32 = 36 + dataSize
+
+        var wav = Data(capacity: 44 + Int(dataSize))
+        wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // RIFF
+        withUnsafeBytes(of: chunkSize.littleEndian) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // WAVE
+        wav.append(contentsOf: [0x66, 0x6d, 0x74, 0x20]) // fmt 
+        withUnsafeBytes(of: UInt32(16).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: channels.littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: sampleRate.littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: byteRate.littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: blockAlign.littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: bitsPerSample.littleEndian) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // data
+        withUnsafeBytes(of: dataSize.littleEndian) { wav.append(contentsOf: $0) }
+        wav.append(Data(count: Int(dataSize)))
+        return wav
     }
 
     private func ggResetAndRestartSideloadKeepAlive() {
@@ -1199,28 +326,7 @@ keep_alive_helper = r"""    private func ggShouldKeepSideloadAlive() -> Bool {
 
         if !self.inForeground && !self.hasActiveAudioSession && self.ggShouldKeepSideloadAlive() {
             if self.ggSilentKeepAlivePlayer == nil {
-                var wav = Data(count: 44 + 16000)
-                wav.withUnsafeMutableBytes { raw in
-                    guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                    let header: [UInt8] = [
-                        0x52, 0x49, 0x46, 0x46,
-                        0xa4, 0x3e, 0x00, 0x00,
-                        0x57, 0x41, 0x56, 0x45,
-                        0x66, 0x6d, 0x74, 0x20,
-                        0x10, 0x00, 0x00, 0x00,
-                        0x01, 0x00,
-                        0x01, 0x00,
-                        0x40, 0x1f, 0x00, 0x00,
-                        0x80, 0x3e, 0x00, 0x00,
-                        0x02, 0x00,
-                        0x10, 0x00,
-                        0x64, 0x61, 0x74, 0x61,
-                        0x80, 0x3e, 0x00, 0x00
-                    ]
-                    for i in 0..<header.count {
-                        ptr[i] = header[i]
-                    }
-                }
+                let wav = self.ggBuildSilentWavData(durationSeconds: 60)
                 let session = AVAudioSession.sharedInstance()
                 let _ = try? session.setCategory(.playback, options: [.mixWithOthers])
                 let _ = try? session.setActive(true)
@@ -1240,8 +346,317 @@ keep_alive_helper = r"""    private func ggShouldKeepSideloadAlive() -> Bool {
         } else if let player = self.ggSilentKeepAlivePlayer {
             player.stop()
             self.ggSilentKeepAlivePlayer = nil
+            if !self.hasActiveAudioSession {
+                let _ = try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
     }
 
     private func updateAccounts("""
-replace_once(wakeup_path, "    private func updateAccounts(", keep_alive_helper, "add resilient ggUpdateSideloadKeepAlive method")
+replace_once(wakeup_path, "    private func updateAccounts(", keep_alive_helper, "add battery-optimized ggUpdateSideloadKeepAlive method")
+
+# 5) Disable tab-bar swipe completely + add optional folder swipe toggle
+replace_once(
+    "submodules/TelegramUI/Sources/TelegramRootController.swift",
+    """        // The server's killswitch for swipes between tabs: any value turns them off, from the next swipe on.
+        tabBarController.swipesBetweenTabsDisabled = { [weak self] in
+            guard let self else {
+                return false
+            }
+            return self.context.getAppConfigValue("ios_killswitch_disable_tab_swipe") != nil
+        }""",
+    """        // GHOST: disable horizontal swipes between root tabs so swiping chat rows always opens chat actions.
+        tabBarController.swipesBetweenTabsDisabled = {
+            return true
+        }""",
+    "disable tab bar swipe",
+)
+
+replace_once(
+    "Ghostgram/GGHooks/UI/ChatList/GGChatListChromeHooks.swift",
+    """    /// Policy: `false` turns off "swipe right to record a story" on the chat list.
+    public static let storyCameraSwipe = GGHookPoint<(AccountContext) -> Bool?>("chatListChrome.storyCameraSwipe")""",
+    """    /// Policy: `false` turns off "swipe right to record a story" on the chat list.
+    public static let storyCameraSwipe = GGHookPoint<(AccountContext) -> Bool?>("chatListChrome.storyCameraSwipe")
+
+    /// Policy: `false` turns off horizontal swiping between folders on the chat list so row swipe actions always trigger.
+    public static let folderSwipe = GGHookPoint<(AccountContext) -> Bool?>("chatListChrome.folderSwipe")""",
+    "add folderSwipe hook point",
+)
+replace_once(
+    "Ghostgram/GGHooks/UI/ChatList/GGChatListChromeHooks.swift",
+    """    public static func allowsStoryCameraSwipe(context: AccountContext) -> Bool {
+        for handler in GGChatListChromeHooks.storyCameraSwipe.handlers {
+            if let value = handler(context) {
+                return value
+            }
+        }
+        return true
+    }
+}""",
+    """    public static func allowsStoryCameraSwipe(context: AccountContext) -> Bool {
+        for handler in GGChatListChromeHooks.storyCameraSwipe.handlers {
+            if let value = handler(context) {
+                return value
+            }
+        }
+        return true
+    }
+
+    public static func allowsFolderSwipe(context: AccountContext) -> Bool {
+        for handler in GGChatListChromeHooks.folderSwipe.handlers {
+            if let value = handler(context) {
+                return value
+            }
+        }
+        return true
+    }
+}""",
+    "add allowsFolderSwipe helper",
+)
+replace_once(
+    "Ghostgram/GGHooks/ChatListUI/GGChatListHooks.swift",
+    """    for handler in GGChatListHooks.hidesSearchMessages.handlers {
+        if handler(context, message) {
+            return true
+        }
+    }
+    return false
+}""",
+    """    for handler in GGChatListHooks.hidesSearchMessages.handlers {
+        if handler(context, message) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Forwarder for modules (e.g. ChatListV2Screen) that import ChatListUI without GGHooks directly.
+public func ggAllowsChatListFolderSwipe(context: AccountContext) -> Bool {
+    return GGChatListChromeHooks.allowsFolderSwipe(context: context)
+}""",
+    "add ggAllowsChatListFolderSwipe forwarder",
+)
+replace_once(
+    "Ghostgram/Features/Interface/Sources/Settings/InterfaceSettings.swift",
+    """    /// SG-B4.
+    static let disableStoryCameraSwipe = GGSetting<Bool>("interface.chatList.disableStoryCameraSwipe", default: false)""",
+    """    /// SG-B4.
+    static let disableStoryCameraSwipe = GGSetting<Bool>("interface.chatList.disableStoryCameraSwipe", default: false)
+    /// Disables horizontal swiping between folders so swiping chat rows always reveals row actions.
+    static let disableFolderSwipe = GGSetting<Bool>("interface.chatList.disableFolderSwipe", default: false)""",
+    "add disableFolderSwipe setting",
+)
+replace_once(
+    "Ghostgram/Features/Interface/Sources/Settings/InterfaceSettings.swift",
+    """        let _ = InterfaceSettings.disableStoryCameraSwipe""",
+    """        let _ = InterfaceSettings.disableStoryCameraSwipe
+        let _ = InterfaceSettings.disableFolderSwipe""",
+    "declare disableFolderSwipe setting",
+)
+replace_once(
+    "Ghostgram/Features/Interface/Sources/ChatList/GGChatListFeatures.swift",
+    """        // SG-B4.
+        GGChatListChromeHooks.storyCameraSwipe.register({ _ in
+            return InterfaceSettings.disableStoryCameraSwipe.value ? false : nil
+        })""",
+    """        // SG-B4.
+        GGChatListChromeHooks.storyCameraSwipe.register({ _ in
+            return InterfaceSettings.disableStoryCameraSwipe.value ? false : nil
+        })
+
+        GGChatListChromeHooks.folderSwipe.register({ _ in
+            return InterfaceSettings.disableFolderSwipe.value ? false : nil
+        })""",
+    "register folderSwipe hook",
+)
+replace_once(
+    "Ghostgram/Features/Interface/Sources/Menu/InterfaceMenu.swift",
+    """        GGMenuRegistry.register(GGMenuRow(id: "interface.chatList.swipeActions", section: main, order: 1100, title: { GGStrings.Interface.Menu.swipeActions }, kind: .choice(.global(InterfaceSettings.swipeActions), options: [
+            GGMenuChoiceOption(value: "all", title: { GGStrings.Interface.Menu.swipeAll }),
+            GGMenuChoiceOption(value: "noDelete", title: { GGStrings.Interface.Menu.swipeNoDelete }),
+            GGMenuChoiceOption(value: "none", title: { GGStrings.Interface.Menu.swipeNone })
+        ])))""",
+    """        GGMenuRegistry.register(GGMenuRow(id: "interface.chatList.swipeActions", section: main, order: 1100, title: { GGStrings.Interface.Menu.swipeActions }, kind: .choice(.global(InterfaceSettings.swipeActions), options: [
+            GGMenuChoiceOption(value: "all", title: { GGStrings.Interface.Menu.swipeAll }),
+            GGMenuChoiceOption(value: "noDelete", title: { GGStrings.Interface.Menu.swipeNoDelete }),
+            GGMenuChoiceOption(value: "none", title: { GGStrings.Interface.Menu.swipeNone })
+        ])))
+        GGMenuRegistry.register(GGMenuRow(id: "interface.chatList.disableFolderSwipe", section: main, order: 1150, title: {
+            return GGLocalization.shared.languageCode == "ru" ? "Отключить свайп между папками" : "Disable Folder Swipe"
+        }, subtitle: {
+            return GGLocalization.shared.languageCode == "ru" ? "Свайп по тексту чата всегда открывает меню действий чата" : "Swiping chat text always opens chat swipe actions"
+        }, kind: .toggle(.global(InterfaceSettings.disableFolderSwipe))))""",
+    "register disableFolderSwipe menu row",
+)
+replace_once(
+    "submodules/ChatListUI/Sources/ChatListControllerNode.swift",
+    """            // Where this list is a tab and the tab bar takes swipes (compact, the horizontal bar), the swipe away from the
+            // other folders at the first and the last one is the tab bar's, between tabs (`tabBarSwipeAllowedDirections`),
+            // and so is every swipe without folders: the story camera's swipe gives way to it (with the rightward
+            // direction gone at the first folder, `panGesture` never opens the camera). Anywhere else, as before.
+            if let tabBarController = self.controller?.parent as? TabBarController, tabBarController.takesSwipesBetweenTabs {
+                guard self.availableFilters.count > 1, self.canBeginHorizontalSwipe else {
+                    return []
+                }
+                var directions: InteractiveTransitionGestureRecognizerDirections = [.leftCenter, .rightCenter]
+                if self.availableFilters.first?.id == self.selectedId {
+                    directions.remove(.rightCenter)
+                }
+                if self.availableFilters.last?.id == self.selectedId {
+                    directions.remove(.leftCenter)
+                }
+                return directions
+            }
+            guard self.availableFilters.count > 1 || (self.controller?.isStoryPostingAvailable == true && !(self.context.sharedContext.callManager?.hasActiveCall ?? false)) else {
+                return []
+            }
+            guard case .chatList(.root) = self.location else {
+                return []
+            }
+            switch self.currentItemNode.visibleContentOffset() {
+            case let .known(value):
+                if value < -self.currentItemNode.tempTopInset {
+                    return []
+                }
+            case .none, .unknown:
+                break
+            }
+            if !self.currentItemNode.isNavigationInAFinalState {
+                return []
+            }
+            if self.currentItemNode.isDragging || self.currentItemNode.isDeceleratingAfterTracking {
+                if self.availableFilters.count <= 1 {
+                    return []
+                } else if self.availableFilters.first?.id == self.selectedId {
+                    return [.leftCenter]
+                }
+            }
+            if self.availableFilters.count > 1 {
+                return [.leftCenter, .rightCenter]
+            } else {
+                return [.rightEdge]
+            }""",
+    """            let allowFolders = self.availableFilters.count > 1 && GGChatListChromeHooks.allowsFolderSwipe(context: self.context)
+            // Where this list is a tab and the tab bar takes swipes (compact, the horizontal bar), the swipe away from the
+            // other folders at the first and the last one is the tab bar's, between tabs (`tabBarSwipeAllowedDirections`),
+            // and so is every swipe without folders: the story camera's swipe gives way to it (with the rightward
+            // direction gone at the first folder, `panGesture` never opens the camera). Anywhere else, as before.
+            if let tabBarController = self.controller?.parent as? TabBarController, tabBarController.takesSwipesBetweenTabs {
+                guard allowFolders, self.canBeginHorizontalSwipe else {
+                    return []
+                }
+                var directions: InteractiveTransitionGestureRecognizerDirections = [.leftCenter, .rightCenter]
+                if self.availableFilters.first?.id == self.selectedId {
+                    directions.remove(.rightCenter)
+                }
+                if self.availableFilters.last?.id == self.selectedId {
+                    directions.remove(.leftCenter)
+                }
+                return directions
+            }
+            guard allowFolders || (self.controller?.isStoryPostingAvailable == true && !(self.context.sharedContext.callManager?.hasActiveCall ?? false)) else {
+                return []
+            }
+            guard case .chatList(.root) = self.location else {
+                return []
+            }
+            switch self.currentItemNode.visibleContentOffset() {
+            case let .known(value):
+                if value < -self.currentItemNode.tempTopInset {
+                    return []
+                }
+            case .none, .unknown:
+                break
+            }
+            if !self.currentItemNode.isNavigationInAFinalState {
+                return []
+            }
+            if self.currentItemNode.isDragging || self.currentItemNode.isDeceleratingAfterTracking {
+                if !allowFolders {
+                    return []
+                } else if self.availableFilters.first?.id == self.selectedId {
+                    return [.leftCenter]
+                }
+            }
+            if allowFolders {
+                return [.leftCenter, .rightCenter]
+            } else {
+                return [.rightEdge]
+            }""",
+    "respect folderSwipe hook in ChatListControllerNode",
+)
+replace_once(
+    "submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenComponent.swift",
+    """            let directions = chatListV2PagerDirections(
+                folderCount: order.count,
+                storyPostingAvailable: (self.environment?.controller() as? ChatListV2Screen)?.isStoryPostingAvailable ?? false,""",
+    """            let directions = chatListV2PagerDirections(
+                folderCount: ggAllowsChatListFolderSwipe(context: component.context) ? order.count : 1,
+                storyPostingAvailable: (self.environment?.controller() as? ChatListV2Screen)?.isStoryPostingAvailable ?? false,""",
+    "respect folderSwipe hook in ChatListV2ScreenComponent",
+)
+
+# 6) Full settings export/import (Ghostgram + Telegram + optional proxies + custom assets)
+replace_once(
+    "Ghostgram/GGSettingsUI/Sources/GGSettingsUI.swift",
+    """/// Screens that live above this module in the dependency graph. Filled at launch from TelegramUI
+/// (W1-2 / orchestrator, see USAGE.md). A `nil` closure hides the row that needs it.
+public final class GGSettingsUIEnvironment {
+    public static let shared = GGSettingsUIEnvironment()
+
+    /// Telegram's own language screen (`SettingsUI.LocalizationListController`), linked from
+    /// «Настройки Ghostgram › Язык»: Ghostgram's language follows Telegram's by default.
+    public var makeTelegramLanguageController: ((AccountContext) -> ViewController)?
+
+    private init() {
+    }
+}""",
+    """/// Summary row for a Telegram settings category or asset group included in a full backup.
+public struct GGTelegramBackupCategorySummary: Equatable {
+    public let title: String
+    public let detail: String
+
+    public init(title: String, detail: String) {
+        self.title = title
+        self.detail = detail
+    }
+}
+
+/// Screens that live above this module in the dependency graph. Filled at launch from TelegramUI
+/// (W1-2 / orchestrator, see USAGE.md). A `nil` closure hides the row that needs it.
+public final class GGSettingsUIEnvironment {
+    public static let shared = GGSettingsUIEnvironment()
+
+    /// Telegram's own language screen (`SettingsUI.LocalizationListController`), linked from
+    /// «Настройки Ghostgram › Язык»: Ghostgram's language follows Telegram's by default.
+    public var makeTelegramLanguageController: ((AccountContext) -> ViewController)?
+
+    /// Full settings backup hooks wired from TelegramUI (`GGFullSettingsBackup`).
+    public var exportTelegramBackup: ((AccountContext, Bool, @escaping ([String: Any]) -> Void) -> Void)?
+    public var previewTelegramBackup: (([String: Any]) -> [GGTelegramBackupCategorySummary])?
+    public var applyTelegramBackup: ((AccountContext, [String: Any], @escaping (Bool) -> Void) -> Void)?
+
+    private init() {
+    }
+}""",
+    "add full backup hooks to GGSettingsUIEnvironment",
+)
+replace_once(
+    "Ghostgram/GGHooks/TelegramUI/GGTelegramUIHooks.swift",
+    """    // Screens GGSettingsUI can not link itself (it sits below SettingsUI).
+    GGSettingsUIEnvironment.shared.makeTelegramLanguageController = { context in
+        return LocalizationListController(context: context)
+    }""",
+    """    // Screens GGSettingsUI can not link itself (it sits below SettingsUI).
+    GGSettingsUIEnvironment.shared.makeTelegramLanguageController = { context in
+        return LocalizationListController(context: context)
+    }
+    GGFullSettingsBackup.register()""",
+    "register GGFullSettingsBackup on launch",
+)
+
+gg_data_screens_swift = 'import Foundation\nimport UIKit\nimport UniformTypeIdentifiers\nimport Display\nimport SwiftSignalKit\nimport TelegramCore\nimport TelegramPresentationData\nimport AccountContext\nimport ItemListUI\nimport PresentationDataUtils\nimport GGCore\n\n// W1-3\'s own rows: «Настройки Ghostgram» (language, export / import with a diff / reset) and\n// «О приложении» (version, links, license). Data operations are GGCore\'s (W1-1); this is the UI.\n\nprivate let ggSourceCodeUrl = "https://github.com/ichmagmaus111/ghostgram"\nprivate let ggPrivacyPolicyUrl = "https://gconnect.cc/privacy"\nprivate let ggImportMaximumFileSize = 32 * 1024 * 1024\n\nfunc ggRegisterBuiltInRows() {\n    // Language: "" follows Telegram, otherwise one of the languages that have Ghostgram strings.\n    GGMenuRegistry.register(GGMenuRow(\n        id: "menu.language",\n        section: .ghostgramSettingsLanguage,\n        order: 100,\n        title: { GGStrings.Menu.Settings.language },\n        icon: .bundle("Chat/Context Menu/Translate"),\n        kind: .choice(.global(GGLocalization.languageOverride), options: ggLanguageOptions())\n    ))\n    GGMenuRegistry.register(GGMenuRow(\n        id: "menu.telegramLanguage",\n        section: .ghostgramSettingsLanguage,\n        order: 200,\n        title: { GGStrings.Menu.Settings.telegramLanguage },\n        icon: .bundle("Chat/Context Menu/Globe"),\n        kind: .action({ menuContext in\n            if let controller = GGSettingsUIEnvironment.shared.makeTelegramLanguageController?(menuContext.context) {\n                menuContext.push(controller)\n            }\n        }),\n        isVisible: { _ in\n            return GGSettingsUIEnvironment.shared.makeTelegramLanguageController != nil\n        }\n    ))\n\n    GGMenuRegistry.register(GGMenuRow(\n        id: "menu.export",\n        section: .ghostgramSettingsData,\n        order: 100,\n        title: { GGStrings.Menu.Settings.exportSettings },\n        subtitle: { GGStrings.Menu.Settings.exportInfo },\n        icon: .bundle("Chat/Context Menu/Share"),\n        kind: .action({ menuContext in\n            ggExportSettings(menuContext: menuContext)\n        })\n    ))\n    GGMenuRegistry.register(GGMenuRow(\n        id: "menu.import",\n        section: .ghostgramSettingsData,\n        order: 200,\n        title: { GGStrings.Menu.Settings.importSettings },\n        subtitle: { GGStrings.Menu.Settings.importInfo },\n        icon: .bundle("Chat/Context Menu/Download"),\n        kind: .action({ menuContext in\n            ggPickSettingsFile(menuContext: menuContext)\n        })\n    ))\n    GGMenuRegistry.register(GGMenuRow(\n        id: "menu.reset",\n        section: .ghostgramSettingsData,\n        order: 300,\n        title: { GGStrings.Menu.Settings.reset },\n        kind: .action({ menuContext in\n            ggConfirmResetAll(menuContext: menuContext)\n        }),\n        isDestructive: true\n    ))\n\n    GGMenuRegistry.register(GGMenuRow(\n        id: "menu.about.version",\n        section: .aboutInfo,\n        order: 100,\n        title: { GGStrings.Menu.About.version },\n        icon: .ghost,\n        kind: .action({ menuContext in\n            UIPasteboard.general.string = ggAppVersionString()\n            menuContext.presentToast(GGStrings.Menu.About.versionCopied)\n        }),\n        label: { _ in\n            return ggAppVersionString()\n        }\n    ))\n    for (index, link) in ggMenuLinks.enumerated() {\n        let id = link.id\n        let url = link.url\n        let username = link.username\n        GGMenuRegistry.register(GGMenuRow(\n            id: "menu.about.\\(id)",\n            section: .aboutLinks,\n            order: (index + 1) * 100,\n            title: {\n                return ggMenuLinkTitle(id)\n            },\n            icon: link.icon,\n            kind: .action({ menuContext in\n                menuContext.openTelegramLink(url)\n            }),\n            label: { _ in\n                return username\n            }\n        ))\n    }\n    GGMenuRegistry.register(GGMenuRow(\n        id: "menu.about.privacy",\n        section: .aboutLinks,\n        order: 900,\n        title: { GGStrings.Menu.About.privacyPolicy },\n        icon: .bundle("Chat/Context Menu/Info"),\n        kind: .action({ menuContext in\n            menuContext.context.sharedContext.applicationBindings.openUrl(ggPrivacyPolicyUrl)\n        })\n    ))\n    GGMenuRegistry.register(GGMenuRow(\n        id: "menu.about.source",\n        section: .aboutLicense,\n        order: 100,\n        title: { GGStrings.Menu.About.sourceCode },\n        icon: .bundle("Chat/Context Menu/Browser"),\n        kind: .action({ menuContext in\n            menuContext.context.sharedContext.applicationBindings.openUrl(ggSourceCodeUrl)\n        })\n    ))\n}\n\n/// Ghostgram\'s languages (owner\'s decision: en, ru, uk, ar). Names are resolved at display time,\n/// so registering the row at launch does not parse every string table.\nprivate let ggMenuLanguageCodes = ["en", "ru", "uk", "ar"]\n\nprivate func ggLanguageOptions() -> [GGMenuChoiceOption] {\n    var options: [GGMenuChoiceOption] = [GGMenuChoiceOption(value: "", title: { GGStrings.Core.Language.followTelegram })]\n    for code in ggMenuLanguageCodes {\n        options.append(GGMenuChoiceOption(value: code, title: {\n            return GGLocalization.shared.availableLanguages.first(where: { $0.code == code })?.nativeName ?? code\n        }))\n    }\n    return options\n}\n\n// MARK: - Export\n\n/// Export full backup (Ghostgram + Telegram settings + custom assets). Prompts whether to include proxies.\nprivate func ggExportSettings(menuContext: GGMenuContext) {\n    if GGSettingsUIEnvironment.shared.exportTelegramBackup == nil {\n        ggWriteAndShareSettingsExport(data: GGSettingsStore.shared.exportData(accounts: GGSettingsStore.shared.registeredAccounts), filePrefix: "ghostgram-settings", menuContext: menuContext)\n        return\n    }\n    let isRu = GGLocalization.shared.languageCode == "ru"\n    let presentationData = menuContext.presentationData\n    let title = isRu ? "Экспорт настроек" : "Export Settings"\n    let text = isRu\n        ? "Сохранить все настройки Ghostgram и Telegram (язык, тема, уведомления, медиа, чаты, шрифты и фоны). Включить настройки прокси (MTProto / SOCKS5 / VLESS)?"\n        : "Save all Ghostgram and Telegram settings (language, theme, notifications, media, chats, fonts & backgrounds). Include proxy settings (MTProto / SOCKS5 / VLESS)?"\n    let withProxyTitle = isRu ? "С прокси" : "Include Proxies"\n    let withoutProxyTitle = isRu ? "Без прокси" : "Without Proxies"\n\n    menuContext.present(textAlertController(context: menuContext.context, title: title, text: text, actions: [\n        TextAlertAction(type: .defaultAction, title: withProxyTitle, action: {\n            ggPerformFullSettingsExport(menuContext: menuContext, includeProxies: true)\n        }),\n        TextAlertAction(type: .genericAction, title: withoutProxyTitle, action: {\n            ggPerformFullSettingsExport(menuContext: menuContext, includeProxies: false)\n        }),\n        TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {})\n    ]))\n}\n\nprivate func ggStripProxyKeys(from dictionary: [String: Any]) -> [String: Any] {\n    var result: [String: Any] = [:]\n    for (key, value) in dictionary {\n        let lower = key.lowercased()\n        if lower.contains("vpn") || lower.contains("vless") || lower.contains("proxy") {\n            continue\n        }\n        result[key] = value\n    }\n    return result\n}\n\nprivate func ggPerformFullSettingsExport(menuContext: GGMenuContext, includeProxies: Bool) {\n    let store = GGSettingsStore.shared\n    let baseData = store.exportData(accounts: store.registeredAccounts)\n    guard let exportTelegram = GGSettingsUIEnvironment.shared.exportTelegramBackup else {\n        ggWriteAndShareSettingsExport(data: baseData, filePrefix: "ghostgram-settings", menuContext: menuContext)\n        return\n    }\n\n    exportTelegram(menuContext.context, includeProxies) { telegramBackup in\n        Queue.concurrentDefaultQueue().async {\n            var finalData = baseData\n            if var root = (try? JSONSerialization.jsonObject(with: baseData, options: [])) as? [String: Any] {\n                if !includeProxies {\n                    if let global = root["global"] as? [String: Any] {\n                        root["global"] = ggStripProxyKeys(from: global)\n                    }\n                    if let appGroup = root["appGroup"] as? [String: Any] {\n                        root["appGroup"] = ggStripProxyKeys(from: appGroup)\n                    }\n                    if let accounts = root["accounts"] as? [String: Any] {\n                        var cleanedAccounts: [String: Any] = [:]\n                        for (accKey, accVal) in accounts {\n                            if let accDict = accVal as? [String: Any] {\n                                cleanedAccounts[accKey] = ggStripProxyKeys(from: accDict)\n                            } else {\n                                cleanedAccounts[accKey] = accVal\n                            }\n                        }\n                        root["accounts"] = cleanedAccounts\n                    }\n                }\n                root["telegramBackup"] = telegramBackup\n                if let merged = try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]) {\n                    finalData = merged\n                }\n            }\n            Queue.mainQueue().async {\n                ggWriteAndShareSettingsExport(data: finalData, filePrefix: "ghostgram-full-backup", menuContext: menuContext)\n            }\n        }\n    }\n}\n\nprivate func ggWriteAndShareSettingsExport(data: Data, filePrefix: String, menuContext: GGMenuContext) {\n    let formatter = DateFormatter()\n    formatter.locale = Locale(identifier: "en_US_POSIX")\n    formatter.dateFormat = "yyyy-MM-dd"\n    let fileName = "\\(filePrefix)-\\(formatter.string(from: Date())).json"\n\n    Queue.concurrentDefaultQueue().async {\n        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ghostgram-export", isDirectory: true)\n        let fileManager = FileManager.default\n        try? fileManager.removeItem(at: directory)\n        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)\n        let url = directory.appendingPathComponent(fileName)\n        let written = (try? data.write(to: url, options: .atomic)) != nil\n        Queue.mainQueue().async {\n            guard written else {\n                menuContext.presentToast(GGStrings.Menu.Settings.exportFailed)\n                return\n            }\n            let activityController = UIActivityViewController(activityItems: [url], applicationActivities: nil)\n            activityController.completionWithItemsHandler = { _, _, _, _ in\n                Queue.concurrentDefaultQueue().async {\n                    try? FileManager.default.removeItem(at: directory)\n                }\n            }\n            menuContext.presentNative(activityController)\n        }\n    }\n}\n\n// MARK: - Import\n\n/// `UIDocumentPickerViewController` holds its delegate weakly; this one keeps itself alive until a callback.\nprivate final class GGDocumentPickerDelegate: NSObject, UIDocumentPickerDelegate {\n    private let completion: (URL?) -> Void\n    private var lifetime: GGDocumentPickerDelegate?\n\n    init(completion: @escaping (URL?) -> Void) {\n        self.completion = completion\n        super.init()\n        self.lifetime = self\n    }\n\n    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {\n        self.completion(urls.first)\n        self.lifetime = nil\n    }\n\n    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {\n        self.completion(nil)\n        self.lifetime = nil\n    }\n}\n\nprivate func ggPickSettingsFile(menuContext: GGMenuContext) {\n    let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.json, UTType.data], asCopy: true)\n    picker.allowsMultipleSelection = false\n    let delegate = GGDocumentPickerDelegate(completion: { url in\n        guard let url else {\n            return\n        }\n        // The picked copy lives in our tmp/Inbox: read it off the main thread and delete it right away.\n        Queue.concurrentDefaultQueue().async {\n            var data: Data?\n            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0\n            if size > 0 && size <= ggImportMaximumFileSize {\n                data = try? Data(contentsOf: url)\n            }\n            try? FileManager.default.removeItem(at: url)\n            Queue.mainQueue().async {\n                ggPreviewImport(data: data, menuContext: menuContext)\n            }\n        }\n    })\n    picker.delegate = delegate\n    menuContext.presentNative(picker)\n}\n\nprivate func ggPreviewImport(data: Data?, menuContext: GGMenuContext) {\n    guard let data else {\n        menuContext.presentToast(GGSettingsImportError.invalidFormat.localizedText)\n        return\n    }\n    let diff: GGSettingsImportDiff\n    do {\n        diff = try GGSettingsStore.shared.importPreview(data)\n    } catch let error as GGSettingsImportError {\n        menuContext.presentToast(error.localizedText)\n        return\n    } catch {\n        menuContext.presentToast(GGSettingsImportError.invalidFormat.localizedText)\n        return\n    }\n    let telegramBackup: [String: Any]?\n    if let root = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],\n       let tb = root["telegramBackup"] as? [String: Any] {\n        telegramBackup = tb\n    } else {\n        telegramBackup = nil\n    }\n    let telegramSummaries = telegramBackup.flatMap { GGSettingsUIEnvironment.shared.previewTelegramBackup?($0) } ?? []\n\n    if diff.isEmpty && telegramSummaries.isEmpty {\n        menuContext.presentToast(GGStrings.Menu.Settings.importNoChanges)\n        return\n    }\n    menuContext.push(ggMakeImportDiffController(diff: diff, telegramBackup: telegramBackup, telegramSummaries: telegramSummaries, menuContext: menuContext))\n}\n\n/// Compact JSON of a value → what a person reads.\nprivate func ggImportValueText(_ json: String) -> String {\n    switch json {\n    case "true":\n        return GGStrings.Menu.Settings.valueOn\n    case "false":\n        return GGStrings.Menu.Settings.valueOff\n    case "null", "":\n        return "—"\n    default:\n        break\n    }\n    var text = json\n    if text.count >= 2 && text.hasPrefix("\\"") && text.hasSuffix("\\"") {\n        text = String(text.dropFirst().dropLast())\n    }\n    if text.count > 48 {\n        text = String(text.prefix(47)) + "…"\n    }\n    return text\n}\n\nprivate enum GGImportDiffEntry: ItemListNodeEntry {\n    case changesHeader(String)\n    case change(index: Int, title: String, detail: String, scope: String?)\n    case notes(String)\n    case telegramHeader(String)\n    case telegramItem(index: Int, title: String, detail: String)\n    case apply(String)\n\n    var section: ItemListSectionId {\n        switch self {\n        case .changesHeader, .change, .notes:\n            return 0\n        case .telegramHeader, .telegramItem:\n            return 1\n        case .apply:\n            return 2\n        }\n    }\n\n    var stableId: Int {\n        switch self {\n        case .changesHeader:\n            return 0\n        case let .change(index, _, _, _):\n            return 1 + index\n        case .notes:\n            return 100_000\n        case .telegramHeader:\n            return 200_000\n        case let .telegramItem(index, _, _):\n            return 200_001 + index\n        case .apply:\n            return Int.max\n        }\n    }\n\n    static func <(lhs: GGImportDiffEntry, rhs: GGImportDiffEntry) -> Bool {\n        return lhs.stableId < rhs.stableId\n    }\n\n    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {\n        let apply = arguments as! () -> Void\n        switch self {\n        case let .changesHeader(text):\n            return ItemListSectionHeaderItem(presentationData: presentationData, text: text.uppercased(), sectionId: self.section)\n        case let .change(_, title, detail, scope):\n            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: title, label: scope ?? "", labelStyle: .text, additionalDetailLabel: detail, sectionId: self.section, style: .blocks, disclosureStyle: .none, action: nil)\n        case let .notes(text):\n            return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)\n        case let .telegramHeader(text):\n            return ItemListSectionHeaderItem(presentationData: presentationData, text: text.uppercased(), sectionId: self.section)\n        case let .telegramItem(_, title, detail):\n            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: title, label: detail, labelStyle: .text, sectionId: self.section, style: .blocks, disclosureStyle: .none, action: nil)\n        case let .apply(title):\n            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: title, kind: .generic, alignment: .center, sectionId: self.section, style: .blocks, action: {\n                apply()\n            })\n        }\n    }\n}\n\nprivate func ggMakeImportDiffController(diff: GGSettingsImportDiff, telegramBackup: [String: Any]?, telegramSummaries: [GGTelegramBackupCategorySummary], menuContext: GGMenuContext) -> ViewController {\n    let context = menuContext.context\n    var dismissImpl: (() -> Void)?\n    let apply: () -> Void = {\n        if !diff.changes.isEmpty {\n            GGSettingsStore.shared.applyImport(diff)\n        }\n        if let telegramBackup, !telegramSummaries.isEmpty, let applyTelegram = GGSettingsUIEnvironment.shared.applyTelegramBackup {\n            applyTelegram(context, telegramBackup) { _ in\n                dismissImpl?()\n                let isRu = GGLocalization.shared.languageCode == "ru"\n                menuContext.presentToast(isRu ? "Все настройки импортированы" : "All settings imported")\n            }\n        } else {\n            dismissImpl?()\n            menuContext.presentToast(GGStrings.Menu.Settings.importDone)\n        }\n    }\n\n    let signal = combineLatest(queue: .mainQueue(), context.sharedContext.presentationData, GGLocalization.shared.languageCodeSignal)\n    |> map { presentationData, _ -> (ItemListControllerState, (ItemListNodeState, () -> Void)) in\n        let storage = GGMenuStorage.shared\n        var entries: [GGImportDiffEntry] = []\n        if !diff.changes.isEmpty {\n            entries.append(.changesHeader(GGStrings.Menu.Settings.importChanges(count: diff.changes.count)))\n            for (index, change) in diff.changes.enumerated() {\n                var title = change.key\n                if let row = storage.row(forSettingKey: change.key) {\n                    title = row.title()\n                    // A child of «Скрыть в сообщениях» is «Время» on its own: name its group too.\n                    if let groupId = storage.groupByChildId[row.id], let group = storage.rowsById[groupId] {\n                        title = group.title() + " › " + title\n                    }\n                }\n                let scope: String?\n                switch change.scope {\n                case .account:\n                    scope = GGStrings.Menu.Settings.scopeAccount\n                case .global, .appGroup:\n                    scope = nil\n                }\n                entries.append(.change(index: index, title: title, detail: "\\(ggImportValueText(change.oldValue)) → \\(ggImportValueText(change.newValue))", scope: scope))\n            }\n        }\n        var notes: [String] = []\n        if !diff.skippedKeys.isEmpty {\n            notes.append(GGStrings.Menu.Settings.importSkipped(count: diff.skippedKeys.count))\n        }\n        if !diff.unknownKeys.isEmpty {\n            notes.append(GGStrings.Menu.Settings.importUnknown(count: diff.unknownKeys.count))\n        }\n        if !diff.unmatchedAccounts.isEmpty {\n            notes.append(GGStrings.Menu.Settings.importUnmatchedAccounts(count: diff.unmatchedAccounts.count))\n        }\n        if !notes.isEmpty {\n            entries.append(.notes(notes.joined(separator: "\\n")))\n        }\n        if !telegramSummaries.isEmpty {\n            let isRu = GGLocalization.shared.languageCode == "ru"\n            entries.append(.telegramHeader(isRu ? "Настройки Telegram и файлы" : "Telegram Settings & Files"))\n            for (index, summary) in telegramSummaries.enumerated() {\n                entries.append(.telegramItem(index: index, title: summary.title, detail: summary.detail))\n            }\n        }\n        entries.append(.apply(GGStrings.Menu.Settings.importApply))\n\n        let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(GGStrings.Menu.Settings.importTitle), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back), animateChanges: false)\n        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, animateChanges: false)\n        return (controllerState, (listState, apply))\n    }\n\n    let controller = ItemListController(context: context, state: signal)\n    dismissImpl = { [weak controller] in\n        if let navigationController = controller?.navigationController as? NavigationController {\n            let _ = navigationController.popViewController(animated: true)\n        }\n    }\n    return controller\n}\n\n// MARK: - Reset\n\nprivate func ggConfirmResetAll(menuContext: GGMenuContext) {\n    let presentationData = menuContext.presentationData\n    menuContext.present(textAlertController(context: menuContext.context, title: GGStrings.Menu.Settings.resetTitle, text: GGStrings.Menu.Settings.resetText, actions: [\n        TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {}),\n        TextAlertAction(type: .destructiveAction, title: GGStrings.Menu.Settings.resetConfirm, action: {\n            let store = GGSettingsStore.shared\n            store.resetAll(accounts: store.registeredAccounts)\n            menuContext.presentToast(GGStrings.Menu.Settings.resetDone)\n        })\n    ]))\n}\n'
+with open("Ghostgram/GGSettingsUI/Sources/Screens/GGSettingsDataScreens.swift", "w", encoding="utf-8") as f:
+    f.write(gg_data_screens_swift)
+print("Synced Ghostgram/GGSettingsUI/Sources/Screens/GGSettingsDataScreens.swift.")
