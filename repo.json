@@ -12,22 +12,103 @@
       "bundleID": "com.ghostgram.app",
       "developerName": "Ghostgram Sideload",
       "subtitle": "Enhanced Telegram client for iOS",
-      "localizedDescription": "Ghostgram sideload build for iOS.",
+      "localizedDescription": "Ghostgram 13.5 (build 3741, version 13.5.3741):\n- Оптимизация автономности: 60-сек тихий буфер вместо 1-сек петли, корректная деактивация AVAudioSession, починена пауза keep-alive при Режиме энергосбережения + заряд ≤ 15%, убраны лишние пробуждения Postbox при пустой шторке уведомлений.\n- Исправлены свайпы в списке чатов: отключён свайп между вкладками таббара + добавлен тумблер «Отключить свайп между папками» (Настройки → Ghostgram → Внешний вид → Список чатов).\n- Полный экспорт/импорт всех настроек Ghostgram и Telegram (язык, тема, уведомления, медиа, чаты, опционально прокси, шрифты/фоны) в Настройки → Ghostgram → Ещё → Настройки Ghostgram.\n- Постоянный Bundle ID com.ghostgram.app и автоинкремент версии 13.5.3741 для обновлений поверх в iApps Store без удаления и потери данных.",
       "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/Telegram/Telegram-iOS/Images.xcassets/AppIcon.appiconset/Icon-App-60x60@3x.png",
       "tintColor": "007AFF",
-      "version": "13.5.3740",
-      "versionDate": "2026-12-13",
-      "versionDescription": "Ghostgram 13.5 (build 3740)",
-      "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3740/Ghostgram.ipa",
-      "size": 122683392,
+      "version": "13.5.3741",
+      "versionDate": "2026-12-14",
+      "versionDescription": "Ghostgram 13.5 (build 3741, version 13.5.3741):\n- Оптимизация автономности: 60-сек тихий буфер вместо 1-сек петли, корректная деактивация AVAudioSession, починена пауза keep-alive при Режиме энергосбережения + заряд ≤ 15%, убраны лишние пробуждения Postbox при пустой шторке уведомлений.\n- Исправлены свайпы в списке чатов: отключён свайп между вкладками таббара + добавлен тумблер «Отключить свайп между папками» (Настройки → Ghostgram → Внешний вид → Список чатов).\n- Полный экспорт/импорт всех настроек Ghostgram и Telegram (язык, тема, уведомления, медиа, чаты, опционально прокси, шрифты/фоны) в Настройки → Ghostgram → Ещё → Настройки Ghostgram.\n- Постоянный Bundle ID com.ghostgram.app и автоинкремент версии 13.5.3741 для обновлений поверх в iApps Store без удаления и потери данных.",
+      "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3741/Ghostgram.ipa",
+      "size": 97838329,
       "versions": [
+        {
+          "version": "13.5.3741",
+          "buildVersion": "3741",
+          "date": "2026-12-14",
+          "localizedDescription": "Ghostgram 13.5 (build 3741, version 13.5.3741):\n- Оптимизация автономности: 60-сек тихий буфер вместо 1-сек петли, корректная деактивация AVAudioSession, починена пауза keep-alive при Режиме энергосбережения + заряд ≤ 15%, убраны лишние пробуждения Postbox при пустой шторке уведомлений.\n- Исправлены свайпы в списке чатов: отключён свайп между вкладками таббара + добавлен тумблер «Отключить свайп между папками» (Настройки → Ghostgram → Внешний вид → Список чатов).\n- Полный экспорт/импорт всех настроек Ghostgram и Telegram (язык, тема, уведомления, медиа, чаты, опционально прокси, шрифты/фоны) в Настройки → Ghostgram → Ещё → Настройки Ghostgram.\n- Постоянный Bundle ID com.ghostgram.app и автоинкремент версии 13.5.3741 для обновлений поверх в iApps Store без удаления и потери данных.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3741/Ghostgram.ipa",
+          "size": 97838329,
+          "minOSVersion": "15.0"
+        },
         {
           "version": "13.5.3740",
           "buildVersion": "3740",
           "date": "2026-12-13",
-          "localizedDescription": "Ghostgram 13.5 (build 3740)",
+          "localizedDescription": "Automatically removes delivered iOS notifications in Notification Center as soon as messages are read on PC / another device (via Postbox combinedReadState + renderedTotalUnreadCount + appliedIncomingReadMessages).",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3740/Ghostgram.ipa",
-          "size": 122683392,
+          "size": 99085912,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3739",
+          "buildVersion": "3739",
+          "date": "2026-12-13",
+          "localizedDescription": "Fixed background notification privacy bug (isPasscodeLocked instead of isCurrentlyLocked, which was always true in background and hid sender/text/avatar behind 'Новое сообщение').",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3739/Ghostgram.ipa",
+          "size": 99080429,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3738",
+          "buildVersion": "3738",
+          "date": "2026-12-13",
+          "localizedDescription": "Built locally on Apple M1 (Xcode 27.2). Includes:\n- Communication Notification avatars (INSendMessageIntent + INPerson + INImage from mediaBox with colored initials fallback)\n- Lock-screen Quick Reply (native r/gr/c/t categories)\n- Auto-clear read notifications (native ClearNotificationsManager ID format)\n- Live app icon badge count\n- Photo preview attachments (UNNotificationAttachment)\n- Smart media/caption/duration/forum-topic formatting + Reaction notifications\n- Anti-spam sound cooldown (3s per chat)\n- Passcode lock privacy + Multi-account support\n- Resilient silent audio keep-alive (auto-recovers after calls/YouTube/Siri, pauses on Low Power Mode <=15%)\n- All APNs registrations blocked in sideload fallback mode (no duplicate 'У вас новое сообщение'), PlugIns stripped, Game Mode disabled in final Info.plist.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3738/Ghostgram.ipa",
+          "size": 99080379,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3737.2",
+          "buildVersion": "3737.2",
+          "date": "2026-12-12",
+          "localizedDescription": "Includes: App Group sideload fallback, AorusGram-style background keep-alive & decrypted local notifications, GGSideloadNoApns.framework (no duplicate 'У вас новое сообщение'), PlugIns stripped, and Info.plist patched with LSSupportsGameMode=false, GCSupportsGameMode=false, LSApplicationCategoryType=public.app-category.social-networking.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3737.2/Ghostgram.ipa",
+          "size": 97857790,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3737.1",
+          "buildVersion": "3737.1",
+          "date": "2026-12-12",
+          "localizedDescription": "Fast-patched Ghostgram 13.5 (b3737) with GGSideloadNoApns.framework injected and PlugIns stripped: blocks all APNs registrations in sideload mode so only decrypted local notifications (with sender & message text) appear, with zero duplicate 'У вас новое сообщение' alerts.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3737.1/Ghostgram.ipa",
+          "size": 97857728,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3737",
+          "buildVersion": "3737",
+          "date": "2026-12-12",
+          "localizedDescription": "Sideload IPA build of Ghostgram 13.5 (build 3737) for GBox / iApps Store / ESign. Includes App Group fallback, Game Mode disabled, and AorusGram-style background keep-alive + decrypted local notifications.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3737/Ghostgram.ipa",
+          "size": 99003073,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3735.1",
+          "buildVersion": "3735.1",
+          "date": "2026-12-12",
+          "localizedDescription": "Patched Info.plist (LSSupportsGameMode=false, GCSupportsGameMode=false, LSApplicationCategoryType=public.app-category.social-networking) to disable iOS Game Mode / Apple Games overlay on sideloaded builds.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3735.1/Ghostgram.ipa",
+          "size": 99058597,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3735",
+          "buildVersion": "3735",
+          "date": "2026-12-11",
+          "localizedDescription": "Sideload IPA build of Ghostgram 13.5 (build 3735) for GBox / TrollStore / AltStore / SideStore. Includes App Group fallback for sideloading without App Group entitlements.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3735/Ghostgram.ipa",
+          "size": 98996748,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3734",
+          "buildVersion": "3734",
+          "date": "2026-12-11",
+          "localizedDescription": "Sideload IPA build of Ghostgram 13.5 (build 3734) for GBox / TrollStore / AltStore / SideStore.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3734/Ghostgram.ipa",
+          "size": 98995864,
           "minOSVersion": "15.0"
         }
       ]
