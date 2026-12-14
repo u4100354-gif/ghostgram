@@ -85,10 +85,12 @@ def main() -> None:
     # Verify final IPA
     with zipfile.ZipFile(ipa_path, "r") as z:
         names = z.namelist()
-        assert not any("/PlugIns/" in n for n in names), "PlugIns/ still present!"
-        assert not any("/_CodeSignature/" in n for n in names), "_CodeSignature/ still present!"
         plist_entries = [n for n in names if n.endswith(".app/Info.plist") and n.count("/") == 2]
         assert len(plist_entries) == 1
+        app_prefix = plist_entries[0][:-len("Info.plist")]
+        assert not any(n.startswith(app_prefix + "PlugIns/") for n in names), "PlugIns/ still present!"
+        assert not any(n.startswith(app_prefix + "_CodeSignature/") for n in names), "App _CodeSignature/ still present!"
+        assert (app_prefix + "embedded.mobileprovision") not in names, "embedded.mobileprovision still present!"
         pl = plistlib.loads(z.read(plist_entries[0]))
         print("Verified post-processed IPA:")
         for k in (
