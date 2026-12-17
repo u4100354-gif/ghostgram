@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Post-process built Ghostgram.ipa for sideloading (iApps Store / GBox / Feather / ESign).
+"""Post-process built Ghostgram.ipa for seamless in-place sideload updates (iApps Store / GBox / Feather / ESign).
 
-- Sets permanent Bundle ID `com.ghostgram.app` (and updates BGTaskSchedulerPermittedIdentifiers / CFBundleURLTypes)
+- Sets permanent Bundle ID `com.ghostgram.app` (app + all nested Frameworks/*.framework/Info.plist)
+- Updates BGTaskSchedulerPermittedIdentifiers and CFBundleURLTypes to `com.ghostgram.app`
 - Sets display name `Ghostgram` and incrementing CFBundleShortVersionString `<app_version>.<build>`
 - Disables iOS Game Mode / Apple Games overlay
-- Strips PlugIns/, _CodeSignature/, and fake embedded.mobileprovision
+- Strips PlugIns/, ALL _CodeSignature/ directories (app root + every nested .framework),
+  fake embedded.mobileprovision, and Mach-O LC_CODE_SIGNATURE (via `codesign --remove-signature`)
+  so signers cleanly re-sign every binary under one Team ID for in-place updates.
 """
 import os
 import plistlib
@@ -19,7 +22,7 @@ OLD_BUNDLE_ID = "ph.telegra.Telegraph"
 NEW_BUNDLE_ID = "com.ghostgram.app"
 
 
-def patch_info_plist(plist_path: str, app_version: str, build_number: str) -> None:
+def patch_info_plist(plist_path: str, app_version: str, build_number: str) -> str:
     with open(plist_path, "rb") as f:
         pl = plistlib.load(f)
 
@@ -48,6 +51,63 @@ def patch_info_plist(plist_path: str, app_version: str, build_number: str) -> No
     with open(plist_path, "wb") as f:
         plistlib.dump(pl, f, fmt=plistlib.FMT_BINARY)
 
+    return str(pl.get("CFBundleExecutable", "Ghostgram"))
+
+
+def remove_macho_signature(binary_path: str) -> None:
+    if not os.path.isfile(binary_path):
+        return
+    if shutil.which("codesign") is None:
+        return
+    res = subprocess.run(
+        ["codesign", "--remove-signature", binary_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="ignore").strip()
+        if "not signed at all" not in err:
+            print(f"Warning: codesign --remove-signature {os.path.basename(binary_path)}: {err}")
+
+
+def patch_nested_frameworks(app_dir: str, build_number: str) -> None:
+    frameworks_dir = os.path.join(app_dir, "Frameworks")
+    if not os.path.isdir(frameworks_dir):
+        return
+
+    for entry in sorted(os.listdir(frameworks_dir)):
+        full_path = os.path.join(frameworks_dir, entry)
+        if entry.endswith(".dylib") and os.path.isfile(full_path):
+            remove_macho_signature(full_path)
+            continue
+        if not entry.endswith(".framework") or not os.path.isdir(full_path):
+            continue
+
+        sig_dir = os.path.join(full_path, "_CodeSignature")
+        if os.path.isdir(sig_dir):
+            shutil.rmtree(sig_dir)
+
+        fw_plist = os.path.join(full_path, "Info.plist")
+        exec_name = entry[:-len(".framework")]
+        if os.path.isfile(fw_plist):
+            with open(fw_plist, "rb") as f:
+                pl = plistlib.load(f)
+            changed = False
+            bid = pl.get("CFBundleIdentifier")
+            if isinstance(bid, str) and OLD_BUNDLE_ID in bid:
+                pl["CFBundleIdentifier"] = bid.replace(OLD_BUNDLE_ID, NEW_BUNDLE_ID)
+                changed = True
+            if "CFBundleVersion" in pl and isinstance(pl["CFBundleVersion"], str):
+                pl["CFBundleVersion"] = str(build_number)
+                changed = True
+            if isinstance(pl.get("CFBundleExecutable"), str):
+                exec_name = pl["CFBundleExecutable"]
+            if changed:
+                with open(fw_plist, "wb") as f:
+                    plistlib.dump(pl, f, fmt=plistlib.FMT_BINARY)
+
+        remove_macho_signature(os.path.join(full_path, exec_name))
+
 
 def main() -> None:
     if len(sys.argv) != 4:
@@ -67,7 +127,7 @@ def main() -> None:
         app_dir = os.path.join(payload_dir, app_dirs[0])
         plist_path = os.path.join(app_dir, "Info.plist")
 
-        patch_info_plist(plist_path, app_version, build_number)
+        exec_name = patch_info_plist(plist_path, app_version, build_number)
 
         for rel in ("PlugIns", "_CodeSignature", "embedded.mobileprovision"):
             target = os.path.join(app_dir, rel)
@@ -75,6 +135,9 @@ def main() -> None:
                 shutil.rmtree(target)
             elif os.path.exists(target):
                 os.remove(target)
+
+        remove_macho_signature(os.path.join(app_dir, exec_name))
+        patch_nested_frameworks(app_dir, build_number)
 
         tmp_ipa = ipa_path + ".tmp"
         if os.path.exists(tmp_ipa):
@@ -89,8 +152,20 @@ def main() -> None:
         assert len(plist_entries) == 1
         app_prefix = plist_entries[0][:-len("Info.plist")]
         assert not any(n.startswith(app_prefix + "PlugIns/") for n in names), "PlugIns/ still present!"
-        assert not any(n.startswith(app_prefix + "_CodeSignature/") for n in names), "App _CodeSignature/ still present!"
+        assert not any("/_CodeSignature/" in n for n in names), "_CodeSignature/ still present in IPA!"
         assert (app_prefix + "embedded.mobileprovision") not in names, "embedded.mobileprovision still present!"
+
+        fw_plists = [
+            n for n in names
+            if n.startswith(app_prefix + "Frameworks/")
+            and n.endswith(".framework/Info.plist")
+            and n.count("/") == 4
+        ]
+        for fwp in fw_plists:
+            fpl = plistlib.loads(z.read(fwp))
+            fbid = fpl.get("CFBundleIdentifier", "")
+            assert OLD_BUNDLE_ID not in str(fbid), f"Old bundle ID left in {fwp}: {fbid}"
+
         pl = plistlib.loads(z.read(plist_entries[0]))
         print("Verified post-processed IPA:")
         for k in (
@@ -105,6 +180,7 @@ def main() -> None:
             "BGTaskSchedulerPermittedIdentifiers",
         ):
             print(f"  {k}: {pl.get(k)}")
+        print(f"  Frameworks sanitized: {len(fw_plists)} (0 _CodeSignature dirs, 0 {OLD_BUNDLE_ID} IDs)")
 
 
 if __name__ == "__main__":
