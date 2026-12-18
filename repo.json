@@ -1,26 +1,35 @@
 {
-  "name": "Ghostgram Sideload Repo",
+  "name": "Spectre iOS Repo",
   "identifier": "com.ghostgram.sideload.repo",
-  "subtitle": "Personal Ghostgram iOS builds",
-  "description": "Auto-updated Ghostgram iOS sideload builds with permanent Bundle ID (com.ghostgram.app).",
-  "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/Telegram/Telegram-iOS/Images.xcassets/AppIcon.appiconset/Icon-App-60x60@3x.png",
+  "subtitle": "Personal Spectre iOS builds",
+  "description": "Auto-updated Spectre iOS builds (permanent Bundle ID com.ghostgram.app for seamless in-place updates).",
+  "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/.github/assets/spectre/repo-icon.png",
   "website": "https://github.com/u4100354-gif/ghostgram",
   "apps": [
     {
-      "name": "Ghostgram",
+      "name": "Spectre",
       "bundleIdentifier": "com.ghostgram.app",
       "bundleID": "com.ghostgram.app",
-      "developerName": "Ghostgram Sideload",
-      "subtitle": "Enhanced Telegram client for iOS",
-      "localizedDescription": "### Что нового в b3742\n- **Глубокая энергооптимизация в фоне:** отключён 0.5-секундный таймер памяти в релизе, заморожена фоновая докачка дыр/сторис (`managedServiceViews`) и медиа-воркеры (просыпаются только на 1–4с под медиа-уведомления), выключены GCONNECT-значки по умолчанию и фоновая запись AntiDelete в замьюченных каналах.\n- **Импульсный Эко-режим (< 10% или Режим энергосбережения iOS):** уведомления не отключаются — сеть спит 90 сек и коротким импульсом (6 сек) забирает сообщения.\n- **Кружки и медиа при зажатии уведомления (Haptic Touch):** встроенное видео кружков со звуком (`.mp4`), прослушивание голосовых (Opus → `.m4a`), стикеры (WebP/TGS) и GIF (лимит 8 МБ, спойлеры и одноразовые скрыты).\n- **Строгий фильтр замьюченных каналов/чатов:** пропускает только `@упоминания` и прямые ответы тебе.\n- **Простые обновления поверх в iApps Store:** очищены все вложенные `_CodeSignature` и `ph.telegra.Telegraph.*` ID во всех 7 фреймворках; добавлен ручной экран **Настройки → Ghostgram → Ещё → Обновление клиента** (0% фоновых проверок) + автообновляемый `repo.json`.",
-      "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/Telegram/Telegram-iOS/Images.xcassets/AppIcon.appiconset/Icon-App-60x60@3x.png",
-      "tintColor": "007AFF",
-      "version": "13.5.3742",
-      "versionDate": "2026-12-17",
-      "versionDescription": "### Что нового в b3742\n- **Глубокая энергооптимизация в фоне:** отключён 0.5-секундный таймер памяти в релизе, заморожена фоновая докачка дыр/сторис (`managedServiceViews`) и медиа-воркеры (просыпаются только на 1–4с под медиа-уведомления), выключены GCONNECT-значки по умолчанию и фоновая запись AntiDelete в замьюченных каналах.\n- **Импульсный Эко-режим (< 10% или Режим энергосбережения iOS):** уведомления не отключаются — сеть спит 90 сек и коротким импульсом (6 сек) забирает сообщения.\n- **Кружки и медиа при зажатии уведомления (Haptic Touch):** встроенное видео кружков со звуком (`.mp4`), прослушивание голосовых (Opus → `.m4a`), стикеры (WebP/TGS) и GIF (лимит 8 МБ, спойлеры и одноразовые скрыты).\n- **Строгий фильтр замьюченных каналов/чатов:** пропускает только `@упоминания` и прямые ответы тебе.\n- **Простые обновления поверх в iApps Store:** очищены все вложенные `_CodeSignature` и `ph.telegra.Telegraph.*` ID во всех 7 фреймворках; добавлен ручной экран **Настройки → Ghostgram → Ещё → Обновление клиента** (0% фоновых проверок) + автообновляемый `repo.json`.",
-      "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3742/Ghostgram.ipa",
-      "size": 96369624,
+      "developerName": "Spectre",
+      "subtitle": "Private dark-aesthetic Telegram client for iOS",
+      "localizedDescription": "Полный ребрендинг **Spectre** + фикс автопрокрутки чата (Telegram 13.5, build 3743):\n\n- **Фикс автопрокрутки чата и клавиатуры (`CoreList`):** новые сообщения больше не прячутся за полем ввода/клавиатурой и не вызывают лишнюю стрелку `↓`, а закрытие клавиатуры не оставляет пустой зазор под последним сообщением (при чтении старых сообщений вверх прокрутка не сбивается).\n- **Полный ребрендинг Spectre:** новое название и иконка, обновлённые строки интерфейса, новый бейдж Dynamic Island (`SPECTRE`), вырезаны сторонние ссылки Ghostgram (`@ghostgrama/chat/forum`, `gconnect.cc`) и GCONNECT-значки.\n- **5 иконок на выбор без Premium** (*Настройки → Оформление → Иконка приложения*): **Spectre**, **AMOLED**, **Neon**, **Glass**, **Chrome**.\n- **Бесшовное обновление поверх:** сохранён постоянный Bundle ID `com.ghostgram.app` (обновляется поверх без перелогина и потери настроек).",
+      "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/.github/assets/spectre/repo-icon.png",
+      "tintColor": "9C5BB5",
+      "version": "13.5.3743",
+      "versionDate": "2026-12-18",
+      "versionDescription": "Полный ребрендинг **Spectre** + фикс автопрокрутки чата (Telegram 13.5, build 3743):\n\n- **Фикс автопрокрутки чата и клавиатуры (`CoreList`):** новые сообщения больше не прячутся за полем ввода/клавиатурой и не вызывают лишнюю стрелку `↓`, а закрытие клавиатуры не оставляет пустой зазор под последним сообщением (при чтении старых сообщений вверх прокрутка не сбивается).\n- **Полный ребрендинг Spectre:** новое название и иконка, обновлённые строки интерфейса, новый бейдж Dynamic Island (`SPECTRE`), вырезаны сторонние ссылки Ghostgram (`@ghostgrama/chat/forum`, `gconnect.cc`) и GCONNECT-значки.\n- **5 иконок на выбор без Premium** (*Настройки → Оформление → Иконка приложения*): **Spectre**, **AMOLED**, **Neon**, **Glass**, **Chrome**.\n- **Бесшовное обновление поверх:** сохранён постоянный Bundle ID `com.ghostgram.app` (обновляется поверх без перелогина и потери настроек).",
+      "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/spectre-13.5-b3743/Spectre.ipa",
+      "size": 98633004,
       "versions": [
+        {
+          "version": "13.5.3743",
+          "buildVersion": "3743",
+          "date": "2026-12-18",
+          "localizedDescription": "Полный ребрендинг **Spectre** + фикс автопрокрутки чата (Telegram 13.5, build 3743):\n\n- **Фикс автопрокрутки чата и клавиатуры (`CoreList`):** новые сообщения больше не прячутся за полем ввода/клавиатурой и не вызывают лишнюю стрелку `↓`, а закрытие клавиатуры не оставляет пустой зазор под последним сообщением (при чтении старых сообщений вверх прокрутка не сбивается).\n- **Полный ребрендинг Spectre:** новое название и иконка, обновлённые строки интерфейса, новый бейдж Dynamic Island (`SPECTRE`), вырезаны сторонние ссылки Ghostgram (`@ghostgrama/chat/forum`, `gconnect.cc`) и GCONNECT-значки.\n- **5 иконок на выбор без Premium** (*Настройки → Оформление → Иконка приложения*): **Spectre**, **AMOLED**, **Neon**, **Glass**, **Chrome**.\n- **Бесшовное обновление поверх:** сохранён постоянный Bundle ID `com.ghostgram.app` (обновляется поверх без перелогина и потери настроек).",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/spectre-13.5-b3743/Spectre.ipa",
+          "size": 98633004,
+          "minOSVersion": "15.0"
+        },
         {
           "version": "13.5.3742",
           "buildVersion": "3742",
@@ -100,15 +109,6 @@
           "localizedDescription": "Patched Info.plist (LSSupportsGameMode=false, GCSupportsGameMode=false, LSApplicationCategoryType=public.app-category.social-networking) to disable iOS Game Mode / Apple Games overlay on sideloaded builds.",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3735.1/Ghostgram.ipa",
           "size": 99058597,
-          "minOSVersion": "15.0"
-        },
-        {
-          "version": "13.5.3735",
-          "buildVersion": "3735",
-          "date": "2026-12-11",
-          "localizedDescription": "Sideload IPA build of Ghostgram 13.5 (build 3735) for GBox / TrollStore / AltStore / SideStore. Includes App Group fallback for sideloading without App Group entitlements.",
-          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3735/Ghostgram.ipa",
-          "size": 98996748,
           "minOSVersion": "15.0"
         }
       ]
