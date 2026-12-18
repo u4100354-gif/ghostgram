@@ -49,7 +49,7 @@ jobs:
               if not ipa:
                   continue
               tag = rel.get("tag_name", "")
-              m = re.search(r"ghostgram-([0-9.]+)-b([0-9.]+)", tag)
+              m = re.search(r"(?:spectre|ghostgram)-([0-9.]+)-b([0-9.]+)", tag)
               if m:
                   app_ver, build_ver = m.group(1), m.group(2)
                   full_ver = f"{app_ver}.{build_ver}"
@@ -61,7 +61,7 @@ jobs:
                   "version": full_ver,
                   "buildVersion": build_ver,
                   "date": pub_date,
-                  "localizedDescription": (rel.get("body") or f"Ghostgram {tag}").strip(),
+                  "localizedDescription": (rel.get("body") or f"Spectre {tag}").strip(),
                   "downloadURL": ipa["browser_download_url"],
                   "size": ipa["size"],
                   "minOSVersion": "15.0",
@@ -72,24 +72,24 @@ jobs:
               raise SystemExit(0)
 
           latest = versions[0]
-          icon_url = f"https://raw.githubusercontent.com/{repo}/main/Telegram/Telegram-iOS/Images.xcassets/AppIcon.appiconset/Icon-App-60x60@3x.png"
+          icon_url = f"https://raw.githubusercontent.com/{repo}/main/.github/assets/spectre/repo-icon.png"
           repo_data = {
-              "name": "Ghostgram Sideload Repo",
+              "name": "Spectre iOS Repo",
               "identifier": "com.ghostgram.sideload.repo",
-              "subtitle": "Personal Ghostgram iOS builds",
-              "description": "Auto-updated Ghostgram iOS sideload builds with permanent Bundle ID (com.ghostgram.app).",
+              "subtitle": "Personal Spectre iOS builds",
+              "description": "Auto-updated Spectre iOS builds (permanent Bundle ID com.ghostgram.app for seamless in-place updates).",
               "iconURL": icon_url,
               "website": f"https://github.com/{repo}",
               "apps": [
                   {
-                      "name": "Ghostgram",
+                      "name": "Spectre",
                       "bundleIdentifier": "com.ghostgram.app",
                       "bundleID": "com.ghostgram.app",
-                      "developerName": "Ghostgram Sideload",
-                      "subtitle": "Enhanced Telegram client for iOS",
+                      "developerName": "Spectre",
+                      "subtitle": "Private dark-aesthetic Telegram client for iOS",
                       "localizedDescription": latest["localizedDescription"],
                       "iconURL": icon_url,
-                      "tintColor": "007AFF",
+                      "tintColor": "9C5BB5",
                       "version": latest["version"],
                       "versionDate": latest["date"],
                       "versionDescription": latest["localizedDescription"],

@@ -97,25 +97,25 @@ jobs:
 
           ls -lh build-output/ipa
           if [ -f build-output/ipa/Telegram.ipa ]; then
-            mv -f build-output/ipa/Telegram.ipa build-output/ipa/Ghostgram.ipa
+            mv -f build-output/ipa/Telegram.ipa build-output/ipa/Spectre.ipa
           fi
 
-          # Post-process built IPA: permanent com.ghostgram.app Bundle ID, incrementing version, Game Mode off, strip PlugIns
-          python3 .github/scripts/postprocess-ipa.py build-output/ipa/Ghostgram.ipa "${APP_VERSION}" "${BUILD_NUMBER}"
-          ls -lh build-output/ipa/Ghostgram.ipa
+          # Post-process built IPA: permanent com.ghostgram.app Bundle ID, Spectre display name, incrementing version, Game Mode off, strip PlugIns
+          python3 .github/scripts/postprocess-ipa.py build-output/ipa/Spectre.ipa "${APP_VERSION}" "${BUILD_NUMBER}"
+          ls -lh build-output/ipa/Spectre.ipa
 
-      - name: Upload Ghostgram.ipa artifact
+      - name: Upload Spectre.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Ghostgram-${{ env.APP_VERSION }}-${{ env.BUILD_NUMBER }}
-          path: build-output/ipa/Ghostgram.ipa
+          name: Spectre-${{ env.APP_VERSION }}-${{ env.BUILD_NUMBER }}
+          path: build-output/ipa/Spectre.ipa
           retention-days: 30
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="ghostgram-${APP_VERSION}-b${BUILD_NUMBER}"
-          gh release create "$TAG" build-output/ipa/Ghostgram.ipa \
-            --title "Ghostgram ${APP_VERSION} (${BUILD_NUMBER})" \
-            --notes "Sideload IPA build of Ghostgram ${APP_VERSION} (build ${BUILD_NUMBER}) for GBox / iApps Store / ESign. Includes App Group fallback, Game Mode disabled, and AorusGram-style background keep-alive + decrypted local notifications."
+          TAG="spectre-${APP_VERSION}-b${BUILD_NUMBER}"
+          gh release create "$TAG" build-output/ipa/Spectre.ipa \
+            --title "Spectre ${APP_VERSION} (${BUILD_NUMBER})" \
+            --notes "Sideload IPA build of Spectre ${APP_VERSION} (build ${BUILD_NUMBER}) for iApps Store / GBox / ESign. Permanent Bundle ID \`com.ghostgram.app\` for seamless in-place updates."

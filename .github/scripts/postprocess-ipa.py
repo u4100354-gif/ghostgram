@@ -27,8 +27,8 @@ def patch_info_plist(plist_path: str, app_version: str, build_number: str) -> st
         pl = plistlib.load(f)
 
     pl["CFBundleIdentifier"] = NEW_BUNDLE_ID
-    pl["CFBundleName"] = "Ghostgram"
-    pl["CFBundleDisplayName"] = "Ghostgram"
+    pl["CFBundleName"] = "Spectre"
+    pl["CFBundleDisplayName"] = "Spectre"
     pl["CFBundleShortVersionString"] = f"{app_version}.{build_number}"
     pl["CFBundleVersion"] = str(build_number)
     pl["LSSupportsGameMode"] = False
