@@ -1,0 +1,3360 @@
+diff --git a/Tweak/Features/Appearance/LowContrast.mm b/Tweak/Features/Appearance/LowContrast.mm
+index d9d4968..d81a8e5 100644
+--- a/Tweak/Features/Appearance/LowContrast.mm
++++ b/Tweak/Features/Appearance/LowContrast.mm
+@@ -86,16 +86,21 @@ static CGFloat YTKACELowContrastGray(void) {
+ static UIColor *YTKACELowContrastCustomColor(void) {
+     static NSString *cachedValue;
+     static UIColor *cachedColor;
++    static NSObject *lock;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ lock = [NSObject new]; });
+     id stored = YTKACEPreferenceObject(YTKACELowContrastColorKey);
+     NSString *value = [stored isKindOfClass:NSString.class] ? stored : @"#8F8F8F";
+-    if ([value isEqualToString:cachedValue]) return cachedColor;
+-    NSString *hex = [[value stringByReplacingOccurrencesOfString:@"#" withString:@""] uppercaseString];
+-    unsigned int rgb = 0x8F8F8F;
+-    if (hex.length == 6) [[NSScanner scannerWithString:hex] scanHexInt:&rgb];
+-    cachedValue = value;
+-    cachedColor = [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0 green:((rgb >> 8) & 0xFF) / 255.0
+-                                   blue:(rgb & 0xFF) / 255.0 alpha:1.0];
+-    return cachedColor;
++    @synchronized (lock) {
++        if ([value isEqualToString:cachedValue]) return cachedColor;
++        NSString *hex = [[value stringByReplacingOccurrencesOfString:@"#" withString:@""] uppercaseString];
++        unsigned int rgb = 0x8F8F8F;
++        if (hex.length == 6) [[NSScanner scannerWithString:hex] scanHexInt:&rgb];
++        cachedValue = [value copy];
++        cachedColor = [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0 green:((rgb >> 8) & 0xFF) / 255.0
++                                       blue:(rgb & 0xFF) / 255.0 alpha:1.0];
++        return cachedColor;
++    }
+ }
+ 
+ // Bright, unsaturated colors: light gray up to YouTube's off-white, and pure
+diff --git a/Tweak/Features/Compatibility/SideloadCompatibility.mm b/Tweak/Features/Compatibility/SideloadCompatibility.mm
+index 9f05d6f..b0c16c5 100644
+--- a/Tweak/Features/Compatibility/SideloadCompatibility.mm
++++ b/Tweak/Features/Compatibility/SideloadCompatibility.mm
+@@ -38,8 +38,13 @@ static BOOL YTKACEIsSideloaded(void) {
+ 
+ static NSString *YTKACECurrentAccessGroup(void) {
+     static NSString *accessGroup;
++    static NSObject *lock;
+     static dispatch_once_t onceToken;
+-    dispatch_once(&onceToken, ^{
++    dispatch_once(&onceToken, ^{ lock = [NSObject new]; });
++    @synchronized (lock) {
++        if (accessGroup != nil) {
++            return accessGroup;
++        }
+         NSDictionary *query = @{
+             (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+             (__bridge id)kSecAttrAccount: @"YTKACEDummyItem",
+@@ -52,7 +57,10 @@ static BOOL YTKACEIsSideloaded(void) {
+             &result
+         );
+         if (status == errSecItemNotFound) {
+-            status = SecItemAdd((__bridge CFDictionaryRef)query, &result);
++            NSMutableDictionary *addQuery = [query mutableCopy];
++            addQuery[(__bridge id)kSecAttrAccessible] =
++                (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
++            status = SecItemAdd((__bridge CFDictionaryRef)addQuery, &result);
+         }
+         if (status == errSecDuplicateItem) {
+             status = SecItemCopyMatching(
+@@ -69,8 +77,8 @@ static BOOL YTKACEIsSideloaded(void) {
+         } else if (result != NULL) {
+             CFRelease(result);
+         }
+-    });
+-    return accessGroup;
++        return accessGroup;
++    }
+ }
+ 
+ static NSString *YTKACEAccessGroup(id receiver, SEL selector) {
+@@ -306,7 +314,6 @@ void YTKACEInstallSideloadCompatibilityHooks(void) {
+     if (!YTKACEIsSideloaded()) {
+         return;
+     }
+-    YTKACECurrentAccessGroup();
+ 
+     YTKACEInstallInstanceHook(@"UIApplication", @"setDelegate:",
+                               (IMP)YTKACEApplicationSetDelegate,
+diff --git a/Tweak/Features/Downloads/DirectDownloader.mm b/Tweak/Features/Downloads/DirectDownloader.mm
+index b4f30b7..485cb50 100644
+--- a/Tweak/Features/Downloads/DirectDownloader.mm
++++ b/Tweak/Features/Downloads/DirectDownloader.mm
+@@ -1,6 +1,7 @@
+ #import "DirectDownloader.h"
+ #import "StreamResolver.h"
+ #import "DownloadLog.h"
++#import "../../Runtime/Hooking.h"
+ #import "../../Runtime/Preferences.h"
+ 
+ #import <objc/message.h>
+@@ -76,35 +77,55 @@ static BOOL YTKACEDirectWaitWhilePaused(YTKACEDirectTask *task) {
+ 
+ static NSData *YTKACEDirectFetch(NSURLRequest *request, YTKACEDirectTask *task,
+                                  NSInteger *status, NSError **error) {
++    NSObject *lock = [NSObject new];
+     __block NSData *result = nil;
+     __block NSInteger code = 0;
+     __block NSError *failure = nil;
++    __block BOOL timedOut = NO;
+     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+     NSURLSessionDataTask *dataTask = [NSURLSession.sharedSession dataTaskWithRequest:request
+         completionHandler:^(NSData *data, NSURLResponse *response, NSError *taskError) {
+-            result = data;
+-            failure = taskError;
+-            code = [response isKindOfClass:NSHTTPURLResponse.class]
+-                ? ((NSHTTPURLResponse *)response).statusCode : 0;
++            @synchronized (lock) {
++                if (!timedOut) {
++                    result = data;
++                    failure = taskError;
++                    code = [response isKindOfClass:NSHTTPURLResponse.class]
++                        ? ((NSHTTPURLResponse *)response).statusCode : 0;
++                }
++            }
+             dispatch_semaphore_signal(done);
+         }];
+     task.currentTask = dataTask;
+     [dataTask resume];
+     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW,
+             (int64_t)(90 * NSEC_PER_SEC))) != 0) {
++        @synchronized (lock) {
++            timedOut = YES;
++            result = nil;
++            code = 0;
++            failure = YTKACEDirectError(2, @"request timed out");
++        }
+         [dataTask cancel];
+-        failure = YTKACEDirectError(2, @"request timed out");
+     }
+     task.currentTask = nil;
+-    if (status != NULL) *status = code;
+-    if (error != NULL) *error = failure;
+-    return result;
++    NSData *outData = nil;
++    NSInteger outCode = 0;
++    NSError *outError = nil;
++    @synchronized (lock) {
++        outData = result;
++        outCode = code;
++        outError = failure;
++    }
++    if (status != NULL) *status = outCode;
++    if (error != NULL) *error = outError;
++    return outData;
+ }
+ 
+ @interface YTKACEDirectChunkReceiver : NSObject <NSURLSessionDataDelegate>
+ @property(nonatomic, strong) NSMutableData *data;
+ @property(nonatomic, assign) NSInteger status;
+ @property(nonatomic, strong) NSError *error;
++@property(nonatomic, assign) BOOL timedOut;
+ @property(nonatomic, strong) dispatch_semaphore_t done;
+ @property(nonatomic, copy) void (^received)(int64_t bytes);
+ @property(nonatomic, assign) CFAbsoluteTime lastReport;
+@@ -117,8 +138,12 @@ - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)data
+      completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+     (void)session;
+     (void)dataTask;
+-    self.status = [response isKindOfClass:NSHTTPURLResponse.class]
+-        ? ((NSHTTPURLResponse *)response).statusCode : 0;
++    @synchronized (self) {
++        if (!self.timedOut) {
++            self.status = [response isKindOfClass:NSHTTPURLResponse.class]
++                ? ((NSHTTPURLResponse *)response).statusCode : 0;
++        }
++    }
+     completionHandler(NSURLSessionResponseAllow);
+ }
+ 
+@@ -126,19 +151,30 @@ - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)data
+     didReceiveData:(NSData *)data {
+     (void)session;
+     (void)dataTask;
+-    [self.data appendData:data];
+-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+-    if (self.received != nil && now - self.lastReport >= 0.1) {
+-        self.lastReport = now;
+-        self.received((int64_t)self.data.length);
++    int64_t totalLength = 0;
++    void (^report)(int64_t) = nil;
++    @synchronized (self) {
++        if (self.timedOut) return;
++        [self.data appendData:data];
++        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
++        if (self.received != nil && now - self.lastReport >= 0.1) {
++            self.lastReport = now;
++            totalLength = (int64_t)self.data.length;
++            report = self.received;
++        }
+     }
++    if (report != nil) report(totalLength);
+ }
+ 
+ - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+     didCompleteWithError:(NSError *)error {
+     (void)session;
+     (void)task;
+-    self.error = error;
++    @synchronized (self) {
++        if (!self.timedOut) {
++            self.error = error;
++        }
++    }
+     dispatch_semaphore_signal(self.done);
+ }
+ 
+@@ -157,13 +193,24 @@ - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+     [dataTask resume];
+     if (dispatch_semaphore_wait(receiver.done, dispatch_time(DISPATCH_TIME_NOW,
+             (int64_t)(90 * NSEC_PER_SEC))) != 0) {
++        @synchronized (receiver) {
++            receiver.timedOut = YES;
++            receiver.error = YTKACEDirectError(2, @"request timed out");
++        }
+         [dataTask cancel];
+-        receiver.error = YTKACEDirectError(2, @"request timed out");
+     }
+     task.currentTask = nil;
+-    if (status != NULL) *status = receiver.status;
+-    if (error != NULL) *error = receiver.error;
+-    return receiver.error == nil ? receiver.data : nil;
++    NSInteger outStatus = 0;
++    NSError *outError = nil;
++    NSData *outData = nil;
++    @synchronized (receiver) {
++        outStatus = receiver.status;
++        outError = receiver.error;
++        if (outError == nil) outData = [receiver.data copy];
++    }
++    if (status != NULL) *status = outStatus;
++    if (error != NULL) *error = outError;
++    return outData;
+ }
+ 
+ static NSMutableURLRequest *YTKACEDirectAPIRequest(NSString *path, NSDictionary *body,
+@@ -222,7 +269,7 @@ - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+         NSData *proto = YTKACEDirectFetch(
+             YTKACEDirectAPIRequest(@"player?alt=proto", body, visitor), task, &status, NULL);
+         id response = proto.length != 0
+-            ? ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
++            ? YTKACE_INIT_FN(id, id, NSError **)(
+                 [responseClass alloc], initSelector, proto, NULL) : nil;
+         NSMutableArray<YTKACEStreamOption *> *options = [NSMutableArray array];
+         for (YTKACEStreamOption *option in [YTKACEStreamResolver optionsFromPlayerResponse:response]) {
+@@ -340,7 +387,12 @@ - (BOOL)downloadOption:(YTKACEStreamOption *)option
+             NSData *data = YTKACEDirectFetchChunk(request, self.task, ^(int64_t bytes) {
+                 if (progress != nil) progress(chunkStart + bytes);
+             }, &status, &fetchError);
+-            BOOL ok = (status == 206 || status == 200) && data.length != 0 &&
++            if (status == 416 && total <= 0 && offset > 0) {
++                finished = YES;
++                chunk = [NSData data];
++                break;
++            }
++            BOOL ok = (status == 206 || (status == 200 && offset == 0)) && data.length != 0 &&
+                 (total <= 0 || (int64_t)data.length == end - offset + 1);
+             if (ok) {
+                 chunk = data;
+@@ -371,7 +423,15 @@ - (BOOL)downloadOption:(YTKACEStreamOption *)option
+             }
+             return NO;
+         }
+-        [handle writeData:chunk];
++        if (finished && chunk.length == 0) break;
++        NSError *writeError = nil;
++        if (![handle writeData:chunk error:&writeError]) {
++            [handle closeFile];
++            if (error != NULL) {
++                *error = writeError ?: YTKACEDirectError(4, @"disk write failed");
++            }
++            return NO;
++        }
+         offset += (int64_t)chunk.length;
+         if (progress != nil) progress(offset);
+         finished = total > 0 ? offset >= total : (int64_t)chunk.length < YTKACEDirectChunkSize;
+diff --git a/Tweak/Features/Downloads/DownloadCoordinator.mm b/Tweak/Features/Downloads/DownloadCoordinator.mm
+index 79e56bd..ac6b944 100644
+--- a/Tweak/Features/Downloads/DownloadCoordinator.mm
++++ b/Tweak/Features/Downloads/DownloadCoordinator.mm
+@@ -348,8 +348,9 @@ - (instancetype)init {
+         };
+         YTKACEDownloadProgressView.sharedView.cancelHandler = ^(NSString *identifier) {
+             YTKACEDownloadJob *job = weakSelf.activeJobs[identifier];
+-            if (job != nil && job.sabrTask == nil && job.task == nil && job.directTask == nil) {
+-                job.cancelled = YES;
++            if (job == nil) return;
++            job.cancelled = YES;
++            if (job.sabrTask == nil && job.task == nil && job.directTask == nil) {
+                 [YTKACEDownloadProgressView.sharedView finishJob:identifier
+                     success:NO message:YTKACELocalized(@"Cancelled")];
+                 [weakSelf.activeJobs removeObjectForKey:identifier];
+@@ -752,6 +753,13 @@ - (void)showDownloadMenuFromButton:(UIButton *)button {
+     if (!YTKACEDownloadsEnabled()) {
+         return;
+     }
++    if (self.batchCaptions && self.batchCaptionWaiting != nil && self.batchCaptionEnding) {
++        self.batchCaptions = NO;
++        self.batchCaptionDecided = NO;
++        self.batchCaptionLanguage = nil;
++        self.batchCaptionWaiting = nil;
++        self.batchCaptionEnding = NO;
++    }
+     UIView *anchor = self.externalSourceView ?: button;
+     id currentResponse = self.externalResponse
+         ? self.externalResponse : [self videoPlayerResponseFromView:button];
+@@ -857,9 +865,11 @@ - (void)showExternalPlayerMenuFromView:(UIView *)sourceView {
+         return;
+     }
+     __weak YTKACEDownloadCoordinator *weakSelf = self;
++    NSMutableCharacterSet *queryValueAllowed =
++        [NSCharacterSet.URLQueryAllowedCharacterSet mutableCopy];
++    [queryValueAllowed removeCharactersInString:@"&=+#?"];
+     NSString *escaped = [option.URL.absoluteString
+-        stringByAddingPercentEncodingWithAllowedCharacters:
+-            NSCharacterSet.URLQueryAllowedCharacterSet];
++        stringByAddingPercentEncodingWithAllowedCharacters:queryValueAllowed];
+     NSArray *actions = @[
+         [self sheetAction:YTKACELocalized(@"System Player") icon:@"ytkace.system"
+             secondary:nil handler:^{
+@@ -2011,6 +2021,13 @@ - (void)startSABRJob:(YTKACEDownloadJob *)job {
+                 videoBytes:videoBytes phase:mediaPhase];
+         }
+         completion:^(NSURL *videoURL, NSURL *audioURL, NSError *error) {
++            job.sabrTask = nil;
++            if (job.cancelled) {
++                [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
++                    success:NO message:YTKACELocalized(@"Cancelled")];
++                [weakSelf.activeJobs removeObjectForKey:job.identifier];
++                return;
++            }
+             if (error != nil || audioURL == nil || (!job.audioOnly && videoURL == nil)) {
+                 YTKACEStreamOption *fallback = nil;
+                 if ([error.domain isEqualToString:@"YTKACESABR"] &&
+@@ -2167,6 +2184,12 @@ - (void)attachSubtitlesForJob:(YTKACEDownloadJob *)job
+ - (void)saveCompletedURL:(NSURL *)URL
+                       job:(YTKACEDownloadJob *)job
+                 extension:(NSString *)extension {
++    if (job.cancelled) {
++        [NSFileManager.defaultManager removeItemAtURL:URL error:nil];
++        [NSFileManager.defaultManager removeItemAtURL:URL.URLByDeletingLastPathComponent error:nil];
++        [self.activeJobs removeObjectForKey:job.identifier];
++        return;
++    }
+     NSURL *destination = [self destinationForTitle:job.title
+         category:job.category extension:extension];
+     NSError *error = nil;
+@@ -2377,6 +2400,12 @@ - (void)mergeVideoURL:(NSURL *)videoURL
+     __weak YTKACEDownloadCoordinator *weakSelf = self;
+     [YTKACEFFmpegMuxer remuxVideoURL:videoURL audioURL:audioURL
+         outputURL:output completion:^(NSError *error) {
++            if (job.cancelled) {
++                [NSFileManager.defaultManager removeItemAtURL:output error:nil];
++                [NSFileManager.defaultManager removeItemAtURL:videoURL.URLByDeletingLastPathComponent error:nil];
++                [weakSelf.activeJobs removeObjectForKey:job.identifier];
++                return;
++            }
+             if (error != nil) {
+                 [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
+                     success:NO message:YTKACELocalized(@"Failed")];
+diff --git a/Tweak/Features/Downloads/DownloadHooks.mm b/Tweak/Features/Downloads/DownloadHooks.mm
+index eaa2caf..deadeb9 100644
+--- a/Tweak/Features/Downloads/DownloadHooks.mm
++++ b/Tweak/Features/Downloads/DownloadHooks.mm
+@@ -46,7 +46,9 @@
+ id YTKACELatestPlayerAuthorization;
+ 
+ NSString *YTKACELastVideoID(void) {
+-    return [YTKACELastCapturedVideoID copy];
++    @synchronized (YTKACESABRDownloader.class) {
++        return [YTKACELastCapturedVideoID copy];
++    }
+ }
+ static NSString *YTKACERequestVideoID(id request);
+ static void YTKACEPersistPlayerRequest(id request);
+@@ -118,12 +120,14 @@ static void YTKACECaptureOnesieSession(id factory,
+         return;
+     }
+     NSString *videoID = YTKACERequestVideoID(playerRequest);
+-    if (videoID.length == 0) videoID = YTKACELastCapturedVideoID;
++    @synchronized (YTKACESABRDownloader.class) {
++        if (videoID.length == 0) videoID = YTKACELastCapturedVideoID;
++        if (authorization != nil) YTKACELatestPlayerAuthorization = authorization;
++    }
+     YTKACEOnesieSessionState *state = [YTKACEOnesieSessionState new];
+     state.factory = factory;
+     state.playerRequest = YTKACECopyObject(playerRequest);
+     state.authorization = YTKACECopyObject(authorization);
+-    if (authorization != nil) YTKACELatestPlayerAuthorization = authorization;
+     state.dataLoader = dataLoader;
+     state.context = context;
+     state.cryptor = cryptor;
+@@ -374,10 +378,10 @@ static id YTKACECopyObject(id object) {
+ 
+ static void YTKACECaptureService(id receiver, id request) {
+     NSString *videoID = YTKACERequestVideoID(request);
+-    if (videoID.length != 0) YTKACELastCapturedVideoID = videoID;
+     YTKACESABRSetCurrentVideoID(videoID);
+     id requestCopy = YTKACECopyObject(request);
+     @synchronized (YTKACESABRDownloader.class) {
++        if (videoID.length != 0) YTKACELastCapturedVideoID = videoID;
+         YTKACELastPlayerService = receiver;
+         YTKACELastPlayerRequest = requestCopy;
+         YTKACEUsingRestoredRequest = NO;
+@@ -549,9 +553,9 @@ static void YTKACEMakePrefetchPlayerRequest(id receiver,
+ 
+ static void YTKACECaptureFactory(id receiver, id request, id properties, id result) {
+     NSString *videoID = YTKACERequestVideoID(request);
+-    if (videoID.length != 0) YTKACELastCapturedVideoID = videoID;
+     YTKACESABRSetCurrentVideoID(videoID);
+     @synchronized (YTKACESABRDownloader.class) {
++        if (videoID.length != 0) YTKACELastCapturedVideoID = videoID;
+         YTKACELastPlayerFactory = receiver;
+         YTKACELastPlayerRequest = YTKACECopyObject(request);
+         YTKACEUsingRestoredRequest = NO;
+@@ -1233,10 +1237,14 @@ void YTKACEResolvePlayerResponse(NSString *videoID,
+             }
+         }
+     }
+-    if (sourceRequest == nil && YTKACELastInnerTubeContext != nil) {
++    id capturedContext = nil;
++    @synchronized (YTKACESABRDownloader.class) {
++        capturedContext = YTKACELastInnerTubeContext;
++    }
++    if (sourceRequest == nil && capturedContext != nil) {
+         id built = [NSClassFromString(@"YTIPlayerRequest") new];
+         if (YTKACESetValue(built, @"context",
+-                           YTKACECopyObject(YTKACELastInnerTubeContext))) {
++                           YTKACECopyObject(capturedContext))) {
+             sourceRequest = built;
+         }
+     }
+@@ -1245,7 +1253,7 @@ void YTKACEResolvePlayerResponse(NSString *videoID,
+             userInfo:@{NSLocalizedDescriptionKey:
+                 [NSString stringWithFormat:
+                     @"No player request template (service=%d context=%d).",
+-                    service != nil, YTKACELastInnerTubeContext != nil]}]);
++                    service != nil, capturedContext != nil]}]);
+         return;
+     }
+     id request = YTKACECopyObject(sourceRequest);
+@@ -1339,14 +1347,13 @@ void YTKACEReloadPlayer(NSString * _Nullable videoID,
+         Class playbackClass = NSClassFromString(@"YTPlaybackRequest");
+         SEL initializer = NSSelectorFromString(
+             @"initWithProtoRequest:URLRequestProperties:CPN:QOEController:latencyLogger:streamingWatchEnabled:enablePlayerResponseCacheKeyRelaxation:playerResponseCacheToken:streamingWatchHandlers:");
+-        id allocated = [playbackClass alloc];
+-        if ([allocated respondsToSelector:initializer]) {
++        if ([playbackClass instancesRespondToSelector:initializer]) {
+             BOOL streaming = ((BOOL (*)(id, SEL))objc_msgSend)(
+                 playbackRequest, NSSelectorFromString(@"streamingWatchEnabled"));
+             BOOL relaxation = ((BOOL (*)(id, SEL))objc_msgSend)(
+                 playbackRequest, NSSelectorFromString(@"enablePlayerResponseCacheKeyRelaxation"));
+-            routedRequest = ((id (*)(id, SEL, id, id, id, id, id, BOOL, BOOL, id, id))objc_msgSend)(
+-                allocated,
++            routedRequest = YTKACE_INIT_FN(id, id, id, id, id, id, BOOL, BOOL, id, id)(
++                [playbackClass alloc],
+                 initializer,
+                 mutableRequest,
+                 YTKACEGetValue(playbackRequest, @[@"URLRequestProperties"]),
+@@ -1379,11 +1386,14 @@ void YTKACEReloadPlayer(NSString * _Nullable videoID,
+                 service, NSSelectorFromString(@"makePlaybackRequest:responseBlock:errorBlock:"),
+                 routedRequest, response, failure
+             );
+-        } else {
++        } else if (OriginalMakePlayerRequest != NULL) {
+             ((void (*)(id, SEL, id, id, id))OriginalMakePlayerRequest)(
+                 service, NSSelectorFromString(@"makePlayerRequest:responseBlock:errorBlock:"),
+                 mutableRequest, response, failure
+             );
++        } else {
++            failure([NSError errorWithDomain:@"YTKACEPlayerReload" code:3
++                userInfo:@{NSLocalizedDescriptionKey: @"No player request handler is available."}]);
+         }
+     });
+ }
+diff --git a/Tweak/Features/Downloads/DownloadPlaylists.h b/Tweak/Features/Downloads/DownloadPlaylists.h
+index 958a3bf..75aea75 100644
+--- a/Tweak/Features/Downloads/DownloadPlaylists.h
++++ b/Tweak/Features/Downloads/DownloadPlaylists.h
+@@ -17,6 +17,7 @@ NS_ASSUME_NONNULL_BEGIN
+ @interface YTKACEDownloadPlaylistStore : NSObject
+ 
+ + (instancetype)sharedStore;
++- (void)reload;
+ 
+ @property(nonatomic, copy, readonly) NSArray<YTKACEDownloadPlaylist *> *playlists;
+ 
+diff --git a/Tweak/Features/Downloads/DownloadPlaylists.mm b/Tweak/Features/Downloads/DownloadPlaylists.mm
+index 7a64739..6857892 100644
+--- a/Tweak/Features/Downloads/DownloadPlaylists.mm
++++ b/Tweak/Features/Downloads/DownloadPlaylists.mm
+@@ -122,6 +122,11 @@ - (NSURL *)fileURL {
+     return [YTKACEDownloadsRootDirectory() URLByAppendingPathComponent:YTKACEPlaylistFileName];
+ }
+ 
++- (void)reload {
++    [self load];
++    YTKACEPostDownloadLibraryChanged();
++}
++
+ - (void)load {
+     self.storage = [NSMutableArray array];
+     NSData *data = [NSData dataWithContentsOfURL:self.fileURL];
+diff --git a/Tweak/Features/Downloads/FFmpegMuxer.mm b/Tweak/Features/Downloads/FFmpegMuxer.mm
+index 9a60343..1c2cdae 100644
+--- a/Tweak/Features/Downloads/FFmpegMuxer.mm
++++ b/Tweak/Features/Downloads/FFmpegMuxer.mm
+@@ -261,7 +261,8 @@ void YTKACEFFmpegCancelConversion(NSString *identifier) {
+     NSString *artworkPath = nil;
+     if (artwork.length != 0) {
+         artworkPath = [NSTemporaryDirectory()
+-            stringByAppendingPathComponent:@"ytkace-art.jpg"];
++            stringByAppendingPathComponent:[NSString stringWithFormat:@"ytkace-art-%@.jpg",
++                                            NSUUID.UUID.UUIDString]];
+         [artwork writeToFile:artworkPath atomically:YES];
+     }
+     AVFormatContext *audioInput = NULL;
+@@ -322,10 +323,14 @@ void YTKACEFFmpegCancelConversion(NSString *identifier) {
+             goto finish;
+         }
+         AVStream *videoStream = avformat_new_stream(output, NULL);
++        AVStream *audioStream = avformat_new_stream(output, NULL);
++        if (videoStream == NULL || audioStream == NULL) {
++            error = YTKACEFFmpegError(AVERROR(ENOMEM), @"Create streams");
++            goto finish;
++        }
+         avcodec_parameters_from_context(videoStream->codecpar, encoder);
+         videoStream->codecpar->codec_tag = MKTAG('a', 'v', 'c', '1');
+         videoStream->time_base = encoder->time_base;
+-        AVStream *audioStream = avformat_new_stream(output, NULL);
+         avcodec_parameters_copy(audioStream->codecpar,
+                                 audioInput->streams[audioIndex]->codecpar);
+         audioStream->codecpar->codec_tag = 0;
+@@ -354,7 +359,8 @@ void YTKACEFFmpegCancelConversion(NSString *identifier) {
+             (unsigned long)artwork.length, artworkPath ?: @"none");
+         if (artworkPath != nil &&
+             avformat_open_input(&imageInput, artworkPath.UTF8String, NULL, NULL) >= 0 &&
+-            avformat_find_stream_info(imageInput, NULL) >= 0) {
++            avformat_find_stream_info(imageInput, NULL) >= 0 &&
++            imageInput->nb_streams > 0) {
+             const AVCodec *imageCodec =
+                 avcodec_find_decoder(imageInput->streams[0]->codecpar->codec_id);
+             if (imageCodec != NULL) {
+@@ -391,8 +397,13 @@ void YTKACEFFmpegCancelConversion(NSString *identifier) {
+                     encoded->stream_index = videoStream->index;
+                     av_packet_rescale_ts(encoded, encoder->time_base,
+                                          videoStream->time_base);
+-                    av_interleaved_write_frame(output, encoded);
++                    int writeRC = av_interleaved_write_frame(output, encoded);
+                     av_packet_unref(encoded);
++                    if (writeRC < 0) {
++                        av_packet_free(&encoded);
++                        error = YTKACEFFmpegError(writeRC, @"Write video");
++                        goto finish;
++                    }
+                 }
+                 av_packet_free(&encoded);
+             }
+@@ -417,11 +428,20 @@ void YTKACEFFmpegCancelConversion(NSString *identifier) {
+                 av_packet_rescale_ts(packet,
+                     audioInput->streams[audioIndex]->time_base,
+                     audioStream->time_base);
+-                av_interleaved_write_frame(output, packet);
++                int writeRC = av_interleaved_write_frame(output, packet);
++                av_packet_unref(packet);
++                if (writeRC < 0) {
++                    error = YTKACEFFmpegError(writeRC, @"Write audio");
++                    goto finish;
++                }
++            } else {
++                av_packet_unref(packet);
+             }
+-            av_packet_unref(packet);
+         }
+-        av_write_trailer(output);
++        int trailerRC = av_write_trailer(output);
++        if (trailerRC < 0) {
++            error = YTKACEFFmpegError(trailerRC, @"Write trailer");
++        }
+     }
+ 
+ finish:
+@@ -539,51 +559,101 @@ + (void)normalizeMediaURL:(NSURL *)mediaURL
+     });
+ }
+ 
++static uint32_t YTKACEReadBE32(const uint8_t *bytes) {
++    return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
++           ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
++}
++
++static uint64_t YTKACEReadBE64(const uint8_t *bytes) {
++    return ((uint64_t)YTKACEReadBE32(bytes) << 32) | YTKACEReadBE32(bytes + 4);
++}
++
++static NSUInteger YTKACEPatchBoxesInRange(NSFileHandle *handle,
++                                          uint64_t start,
++                                          uint64_t end,
++                                          int width,
++                                          int height,
++                                          int depth) {
++    if (depth > 12 || start >= end) return 0;
++    NSUInteger patched = 0;
++    uint64_t offset = start;
++    while (offset + 8 <= end) {
++        if (![handle seekToOffset:offset error:NULL]) break;
++        NSData *header = [handle readDataUpToLength:8 error:NULL];
++        if (header.length < 8) break;
++        const uint8_t *hdr = (const uint8_t *)header.bytes;
++        uint32_t size32 = YTKACEReadBE32(hdr);
++        uint64_t boxSize = size32;
++        uint64_t headerSize = 8;
++        if (size32 == 1) {
++            NSData *ext = [handle readDataUpToLength:8 error:NULL];
++            if (ext.length < 8) break;
++            boxSize = YTKACEReadBE64((const uint8_t *)ext.bytes);
++            headerSize = 16;
++        } else if (size32 == 0) {
++            boxSize = end - offset;
++        }
++        if (boxSize < headerSize || boxSize > end - offset) break;
++        const uint64_t childStart = offset + headerSize;
++        const uint64_t childEnd = offset + boxSize;
++
++        if (memcmp(hdr + 4, "moov", 4) == 0 ||
++            memcmp(hdr + 4, "trak", 4) == 0 ||
++            memcmp(hdr + 4, "mdia", 4) == 0 ||
++            memcmp(hdr + 4, "minf", 4) == 0 ||
++            memcmp(hdr + 4, "stbl", 4) == 0) {
++            patched += YTKACEPatchBoxesInRange(handle, childStart, childEnd, width, height, depth + 1);
++        } else if (memcmp(hdr + 4, "stsd", 4) == 0 && childStart + 8 <= childEnd) {
++            // FullBox: 4-byte version/flags + 4-byte entry count.
++            patched += YTKACEPatchBoxesInRange(handle, childStart + 8, childEnd, width, height, depth + 1);
++        } else if (memcmp(hdr + 4, "tx3g", 4) == 0 && boxSize >= 46) {
++            uint8_t desc[30];
++            size_t cursor = 0;
++            memset(desc, 0, sizeof(desc));
++            cursor += 4;
++            desc[cursor++] = 0x01;
++            desc[cursor++] = 0xFF;
++            cursor += 4;
++            desc[cursor++] = 0x00;
++            desc[cursor++] = 0x00;
++            desc[cursor++] = 0x00;
++            desc[cursor++] = 0x00;
++            desc[cursor++] = (uint8_t)((height >> 8) & 0xFF);
++            desc[cursor++] = (uint8_t)(height & 0xFF);
++            desc[cursor++] = (uint8_t)((width >> 8) & 0xFF);
++            desc[cursor++] = (uint8_t)(width & 0xFF);
++            cursor += 4;
++            desc[cursor++] = 0x00;
++            desc[cursor++] = 0x01;
++            desc[cursor++] = 0x00;
++            desc[cursor++] = (uint8_t)MAX(16, MIN(72, height / 20));
++            desc[cursor++] = 0xFF;
++            desc[cursor++] = 0xFF;
++            desc[cursor++] = 0xFF;
++            desc[cursor++] = 0xFF;
++            if ([handle seekToOffset:offset + 16 error:NULL] &&
++                [handle writeData:[NSData dataWithBytes:desc length:sizeof(desc)] error:NULL]) {
++                patched++;
++            }
++        }
++        offset = childEnd;
++    }
++    return patched;
++}
++
+ static BOOL YTKACEPatchTextSampleDescription(NSURL *URL,
+                                              int width,
+                                              int height) {
+-    NSMutableData *data = [NSMutableData dataWithContentsOfURL:URL];
+-    if (data.length < 64) return NO;
+-    uint8_t *bytes = (uint8_t *)data.mutableBytes;
+-    const NSUInteger length = data.length;
+-    NSUInteger patched = 0;
+-    for (NSUInteger index = 4; index + 46 <= length; index++) {
+-        if (memcmp(bytes + index, "tx3g", 4) != 0) continue;
+-        const NSUInteger entry = index - 4;
+-        const uint32_t size = ((uint32_t)bytes[entry] << 24) |
+-            ((uint32_t)bytes[entry + 1] << 16) |
+-            ((uint32_t)bytes[entry + 2] << 8) | bytes[entry + 3];
+-        if (size < 46 || entry + size > length) continue;
+-        NSUInteger cursor = entry + 16;
+-        if (cursor + 30 > length) continue;
+-        memset(bytes + cursor, 0, 4);
+-        cursor += 4;
+-        bytes[cursor++] = 0x01;
+-        bytes[cursor++] = 0xFF;
+-        memset(bytes + cursor, 0, 4);
+-        cursor += 4;
+-        bytes[cursor++] = 0x00;
+-        bytes[cursor++] = 0x00;
+-        bytes[cursor++] = 0x00;
+-        bytes[cursor++] = 0x00;
+-        bytes[cursor++] = (uint8_t)((height >> 8) & 0xFF);
+-        bytes[cursor++] = (uint8_t)(height & 0xFF);
+-        bytes[cursor++] = (uint8_t)((width >> 8) & 0xFF);
+-        bytes[cursor++] = (uint8_t)(width & 0xFF);
+-        memset(bytes + cursor, 0, 4);
+-        cursor += 4;
+-        bytes[cursor++] = 0x00;
+-        bytes[cursor++] = 0x01;
+-        bytes[cursor++] = 0x00;
+-        bytes[cursor++] = (uint8_t)MAX(16, MIN(72, height / 20));
+-        bytes[cursor++] = 0xFF;
+-        bytes[cursor++] = 0xFF;
+-        bytes[cursor++] = 0xFF;
+-        bytes[cursor++] = 0xFF;
+-        patched++;
++    NSFileHandle *handle = [NSFileHandle fileHandleForUpdatingURL:URL error:NULL];
++    if (handle == nil) return NO;
++    unsigned long long fileSize = 0;
++    if (![handle seekToEndReturningOffset:&fileSize error:NULL] || fileSize < 64) {
++        [handle closeAndReturnError:NULL];
++        return NO;
+     }
++    NSUInteger patched = YTKACEPatchBoxesInRange(handle, 0, (uint64_t)fileSize, width, height, 0);
++    [handle closeAndReturnError:NULL];
+     if (patched == 0) return NO;
+-    if (![data writeToURL:URL atomically:YES]) return NO;
+     YTKACEDownloadLog(@"subs", @"patched %lu tx3g entries %dx%d",
+                       (unsigned long)patched, width, height);
+     return YES;
+@@ -862,6 +932,9 @@ + (void)embedArtworkData:(NSData *)artworkData
+     exporter.shouldOptimizeForNetworkUse = YES;
+     [exporter exportAsynchronouslyWithCompletionHandler:^{
+         NSError *error = exporter.error;
++        if (exporter.status != AVAssetExportSessionStatusCompleted && error == nil) {
++            error = YTKACEFFmpegError(AVERROR_UNKNOWN, @"Artwork export did not complete");
++        }
+         if (exporter.status == AVAssetExportSessionStatusCompleted) {
+             NSFileManager *manager = NSFileManager.defaultManager;
+             copyfile(mediaURL.fileSystemRepresentation, temporary.fileSystemRepresentation,
+diff --git a/Tweak/Features/Downloads/GlobalDownloadMiniPlayer.mm b/Tweak/Features/Downloads/GlobalDownloadMiniPlayer.mm
+index c082e13..97423fe 100644
+--- a/Tweak/Features/Downloads/GlobalDownloadMiniPlayer.mm
++++ b/Tweak/Features/Downloads/GlobalDownloadMiniPlayer.mm
+@@ -169,6 +169,8 @@ @interface YTKACEGlobalDownloadMiniPlayer : NSObject <UIGestureRecognizerDelegat
+ @property(nonatomic, assign) CGFloat pinchStartSize;
+ @property(nonatomic, assign) NSInteger corner;
+ @property(nonatomic, assign) CGPoint panStartCenter;
++@property(nonatomic, strong) NSURL *artworkURL;
++@property(nonatomic, assign) BOOL backgrounded;
+ @end
+ 
+ @implementation YTKACEGlobalDownloadMiniPlayer
+@@ -199,6 +201,9 @@ - (instancetype)init {
+     [NSNotificationCenter.defaultCenter addObserver:self
+         selector:@selector(applicationBecameActive:)
+         name:UIApplicationDidBecomeActiveNotification object:nil];
++    [NSNotificationCenter.defaultCenter addObserver:self
++        selector:@selector(applicationEnteredBackground:)
++        name:UIApplicationDidEnterBackgroundNotification object:nil];
+     [NSNotificationCenter.defaultCenter addObserver:self
+         selector:@selector(fullPlayerWillShow:)
+         name:YTKACELibraryFullPlayerWillShowNotification object:nil];
+@@ -350,7 +355,6 @@ - (void)applyFrame:(CGRect)frame {
+     self.closeButton.frame = CGRectMake(width - 38.0, 2.0, 36.0, 36.0);
+     self.playButton.frame = CGRectMake(2.0, height - 40.0, 38.0, 36.0);
+     self.progressView.frame = CGRectMake(0.0, height - 3.0, width, 3.0);
+-    [self updateProgress];
+ }
+ 
+ - (void)updateProgress {
+@@ -518,10 +522,18 @@ - (void)playbackChanged:(NSNotification *)notification {
+ 
+ - (void)applicationBecameActive:(NSNotification *)notification {
+     (void)notification;
++    self.backgrounded = NO;
+     if (self.card == nil) return;
+     dispatch_async(dispatch_get_main_queue(), ^{ [self refresh]; });
+ }
+ 
++- (void)applicationEnteredBackground:(NSNotification *)notification {
++    (void)notification;
++    self.backgrounded = YES;
++    [self.positionTimer invalidate];
++    self.positionTimer = nil;
++}
++
+ - (void)refresh {
+     [self buildUI];
+     YTKACEDownloadPlaybackSession *session =
+@@ -531,6 +543,7 @@ - (void)refresh {
+         [self.card removeFromSuperview];
+         [self.positionTimer invalidate];
+         self.positionTimer = nil;
++        self.artworkURL = nil;
+         [self updateVideoAttachment:NO];
+         return;
+     }
+@@ -543,7 +556,13 @@ - (void)refresh {
+     [window bringSubviewToFront:self.card];
+     self.audio = [URL.path containsString:@"/Downloads/Audio/"];
+     self.artworkView.hidden = !self.audio;
+-    self.artworkView.image = self.audio ? YTKACEMediaArtworkImage(URL) : nil;
++    if (!self.audio) {
++        self.artworkURL = nil;
++        self.artworkView.image = nil;
++    } else if (![self.artworkURL isEqual:URL]) {
++        self.artworkURL = URL;
++        self.artworkView.image = YTKACEMediaArtworkImage(URL);
++    }
+     UIImageSymbolConfiguration *configuration =
+         [UIImageSymbolConfiguration configurationWithPointSize:15.0
+                                                         weight:UIImageSymbolWeightBold];
+@@ -551,16 +570,26 @@ - (void)refresh {
+     [self.playButton setImage:[UIImage systemImageNamed:symbol withConfiguration:configuration]
+                      forState:UIControlStateNormal];
+     [self layoutCard];
+-    if (self.positionTimer == nil) {
++    [self updateProgress];
++    BOOL needsTimer = !self.backgrounded && ![self shouldHideCard] && session.player.rate != 0.0f;
++    if (!needsTimer) {
++        [self.positionTimer invalidate];
++        self.positionTimer = nil;
++    } else if (self.positionTimer == nil) {
+         __weak YTKACEGlobalDownloadMiniPlayer *weakSelf = self;
+-        self.positionTimer = [NSTimer scheduledTimerWithTimeInterval:0.35
++        self.positionTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+             repeats:YES block:^(__unused NSTimer *timer) {
+                 YTKACEGlobalDownloadMiniPlayer *strongSelf = weakSelf;
++                if (strongSelf == nil || strongSelf.backgrounded) {
++                    [timer invalidate];
++                    strongSelf.positionTimer = nil;
++                    return;
++                }
+                 [strongSelf layoutCard];
+-                [strongSelf updateProgress];
++                if (!strongSelf.card.hidden) [strongSelf updateProgress];
+                 UIWindow *activeWindow = YTKACEGlobalWindow();
+                 if (strongSelf.card.superview != activeWindow) [strongSelf refresh];
+-                [activeWindow bringSubviewToFront:strongSelf.card];
++                else [activeWindow bringSubviewToFront:strongSelf.card];
+             }];
+     }
+ }
+diff --git a/Tweak/Features/Downloads/PlaylistDownloader.mm b/Tweak/Features/Downloads/PlaylistDownloader.mm
+index f0ad6b0..c8393d8 100644
+--- a/Tweak/Features/Downloads/PlaylistDownloader.mm
++++ b/Tweak/Features/Downloads/PlaylistDownloader.mm
+@@ -62,26 +62,37 @@ static id YTKACEPlaylistVideoRenderer(id entry) {
+     return nil;
+ }
+ 
++static NSObject *YTKACEPlaylistLock(void) {
++    static NSObject *lock;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{ lock = [NSObject new]; });
++    return lock;
++}
++
+ static void YTKACERecordPlaylistItem(NSString *playlistID, id renderer) {
+     NSString *videoID = YTKACEPlaylistText(YTKACEPlaylistValue(renderer, @"videoId"));
+     if (videoID.length == 0) return;
+-    NSMutableSet<NSString *> *seen = YTKACEPlaylistSeen[playlistID];
+-    if (seen == nil) {
+-        seen = [NSMutableSet set];
+-        YTKACEPlaylistSeen[playlistID] = seen;
+-        YTKACEPlaylistItems[playlistID] = [NSMutableArray array];
+-    }
+-    if ([seen containsObject:videoID]) return;
+-    [seen addObject:videoID];
+     NSString *title = YTKACEPlaylistText(YTKACEPlaylistValue(renderer, @"title"));
+     NSString *author = YTKACEPlaylistText(
+         YTKACEPlaylistValue(renderer, @"shortBylineText")) ?:
+         YTKACEPlaylistText(YTKACEPlaylistValue(renderer, @"longBylineText"));
+-    [YTKACEPlaylistItems[playlistID] addObject:@{
+-        @"videoId": videoID,
+-        @"title": title ?: videoID,
+-        @"author": author ?: @""
+-    }];
++    @synchronized (YTKACEPlaylistLock()) {
++        if (YTKACEPlaylistItems == nil) YTKACEPlaylistItems = [NSMutableDictionary dictionary];
++        if (YTKACEPlaylistSeen == nil) YTKACEPlaylistSeen = [NSMutableDictionary dictionary];
++        NSMutableSet<NSString *> *seen = YTKACEPlaylistSeen[playlistID];
++        if (seen == nil) {
++            seen = [NSMutableSet set];
++            YTKACEPlaylistSeen[playlistID] = seen;
++            YTKACEPlaylistItems[playlistID] = [NSMutableArray array];
++        }
++        if ([seen containsObject:videoID]) return;
++        [seen addObject:videoID];
++        [YTKACEPlaylistItems[playlistID] addObject:@{
++            @"videoId": videoID,
++            @"title": title ?: videoID,
++            @"author": author ?: @""
++        }];
++    }
+ }
+ 
+ static NSArray *YTKACEPlaylistContents(id receiver, SEL selector) {
+@@ -90,16 +101,25 @@ static void YTKACERecordPlaylistItem(NSString *playlistID, id renderer) {
+     if (![items isKindOfClass:NSArray.class] || items.count == 0) return items;
+     NSString *playlistID = YTKACEPlaylistText(
+         YTKACEPlaylistValue(receiver, @"playlistId"));
+-    if (playlistID.length == 0) playlistID = YTKACECurrentPlaylistID;
++    if (playlistID.length == 0) {
++        @synchronized (YTKACEPlaylistLock()) {
++            playlistID = [YTKACECurrentPlaylistID copy];
++        }
++    }
+     if (playlistID.length == 0) return items;
+-    NSUInteger before = YTKACEPlaylistItems[playlistID].count;
++    NSUInteger before = 0;
++    @synchronized (YTKACEPlaylistLock()) {
++        before = YTKACEPlaylistItems[playlistID].count;
++    }
+     for (id entry in items) {
+         id renderer = YTKACEPlaylistVideoRenderer(entry);
+         if (renderer != nil) YTKACERecordPlaylistItem(playlistID, renderer);
+     }
+-    NSUInteger after = YTKACEPlaylistItems[playlistID].count;
+-    if (after != before) {
+-        YTKACECurrentPlaylistID = playlistID;
++    @synchronized (YTKACEPlaylistLock()) {
++        NSUInteger after = YTKACEPlaylistItems[playlistID].count;
++        if (after != before) {
++            YTKACECurrentPlaylistID = [playlistID copy];
++        }
+     }
+     return items;
+ }
+@@ -112,9 +132,11 @@ static void YTKACEPlaylistHeaderModel(id receiver, SEL selector, id model) {
+     NSString *playlistID = YTKACEPlaylistText(
+         YTKACEPlaylistValue(renderer, @"playlistId"));
+     if (playlistID.length == 0) return;
+-    YTKACECurrentPlaylistID = playlistID;
+-    YTKACECurrentPlaylistTitle =
+-        YTKACEPlaylistText(YTKACEPlaylistValue(renderer, @"title")) ?: @"";
++    NSString *title = YTKACEPlaylistText(YTKACEPlaylistValue(renderer, @"title")) ?: @"";
++    @synchronized (YTKACEPlaylistLock()) {
++        YTKACECurrentPlaylistID = [playlistID copy];
++        YTKACECurrentPlaylistTitle = [title copy];
++    }
+ }
+ 
+ static NSMutableDictionary<NSString *, UIImage *> *YTKACEPlaylistThumbnails;
+@@ -614,7 +636,11 @@ static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *i
+ static void YTKACENoteAuthorization(id receiver, id request) {
+     if (![request isKindOfClass:NSURLRequest.class]) return;
+     NSString *host = ((NSURLRequest *)request).URL.host;
+-    if ([host containsString:@"youtube"]) YTKACERequestAuthorization = receiver;
++    if ([host containsString:@"youtube"]) {
++        @synchronized (YTKACESABRDownloader.class) {
++            YTKACERequestAuthorization = receiver;
++        }
++    }
+ }
+ 
+ static void YTKACEAuthorizeCompletion(id receiver, SEL selector, id request, id handler) {
+@@ -629,7 +655,10 @@ static void YTKACEAuthorizeCallback(id receiver, SEL selector, id request, id ca
+ 
+ // The signed-in account's "Bearer ..." header, from YouTube's own authorizer; nil when signed out.
+ NSString *YTKACEYouTubeAuthHeader(void) {
+-    id auth = YTKACELatestPlayerAuthorization ?: YTKACERequestAuthorization;
++    id auth = nil;
++    @synchronized (YTKACESABRDownloader.class) {
++        auth = YTKACELatestPlayerAuthorization ?: YTKACERequestAuthorization;
++    }
+     if (auth == nil) return nil;
+     for (NSString *selectorName in @[@"accessToken", @"token", @"authToken", @"oauthToken"]) {
+         SEL selector = NSSelectorFromString(selectorName);
+@@ -691,19 +720,39 @@ static void YTKACEAuthorizeCallback(id receiver, SEL selector, id request, id ca
+         if (authHeader.length != 0 && pageID.length != 0) [request setValue:pageID forHTTPHeaderField:@"X-Goog-PageId"];
+         request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+         dispatch_semaphore_t done = dispatch_semaphore_create(0);
++        NSObject *reqLock = [NSObject new];
+         __block NSData *data = nil;
+         __block NSInteger status = 0;
+-        [[session dataTaskWithRequest:request
++        __block BOOL timedOut = NO;
++        NSURLSessionDataTask *pageTask = [session dataTaskWithRequest:request
+             completionHandler:^(NSData *result, NSURLResponse *response, __unused NSError *error) {
+-            data = result;
+-            if ([response isKindOfClass:NSHTTPURLResponse.class]) status = ((NSHTTPURLResponse *)response).statusCode;
++            @synchronized (reqLock) {
++                if (!timedOut) {
++                    data = result;
++                    if ([response isKindOfClass:NSHTTPURLResponse.class]) status = ((NSHTTPURLResponse *)response).statusCode;
++                }
++            }
+             dispatch_semaphore_signal(done);
+-        }] resume];
+-        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)));
+-        id json = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+-        if (![json isKindOfClass:NSDictionary.class] || status >= 400) {
++        }];
++        [pageTask resume];
++        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC))) != 0) {
++            @synchronized (reqLock) {
++                timedOut = YES;
++                data = nil;
++                status = 0;
++            }
++            [pageTask cancel];
++        }
++        NSData *pageData = nil;
++        NSInteger pageStatus = 0;
++        @synchronized (reqLock) {
++            pageData = data;
++            pageStatus = status;
++        }
++        id json = pageData != nil ? [NSJSONSerialization JSONObjectWithData:pageData options:0 error:nil] : nil;
++        if (![json isKindOfClass:NSDictionary.class] || pageStatus >= 400) {
+             YTKACEDownloadLog(@"playlist", @"page %lu failed status=%ld bytes=%lu auth=%d", (unsigned long)page,
+-                              (long)status, (unsigned long)data.length, authHeader.length != 0);
++                              (long)pageStatus, (unsigned long)pageData.length, authHeader.length != 0);
+             break;
+         }
+         id newVisitor = json[@"responseContext"][@"visitorData"];
+@@ -1038,7 +1087,10 @@ static BOOL YTKACELooksLikeJunk(NSString *run) {
+ }
+ 
+ static NSArray<NSDictionary *> *YTKACECurrentPlaylistItems(void) {
+-    NSString *playlistID = YTKACECurrentPlaylistID;
++    NSString *playlistID = nil;
++    @synchronized (YTKACEPlaylistLock()) {
++        playlistID = [YTKACECurrentPlaylistID copy];
++    }
+     UIViewController *browse = YTKACEPlaylistBrowseController;
+     NSArray<NSDictionary *> *found = nil;
+     for (NSString *name in @[@"response", @"model", @"browseResponse"]) {
+@@ -1047,20 +1099,24 @@ static BOOL YTKACELooksLikeJunk(NSString *run) {
+         if (items.count != 0) { found = items; break; }
+     }
+     if (playlistID.length == 0) return found ?: @[];
+-    NSMutableArray<NSDictionary *> *cached = YTKACEPlaylistItems[playlistID];
+-    if (cached == nil) {
+-        cached = [NSMutableArray array];
+-        YTKACEPlaylistItems[playlistID] = cached;
+-        YTKACEPlaylistSeen[playlistID] = [NSMutableSet set];
+-    }
+-    NSMutableSet<NSString *> *seen = YTKACEPlaylistSeen[playlistID];
+-    for (NSDictionary *item in found) {
+-        NSString *videoID = item[@"videoId"];
+-        if ([seen containsObject:videoID]) continue;
+-        [seen addObject:videoID];
+-        [cached addObject:item];
++    @synchronized (YTKACEPlaylistLock()) {
++        if (YTKACEPlaylistItems == nil) YTKACEPlaylistItems = [NSMutableDictionary dictionary];
++        if (YTKACEPlaylistSeen == nil) YTKACEPlaylistSeen = [NSMutableDictionary dictionary];
++        NSMutableArray<NSDictionary *> *cached = YTKACEPlaylistItems[playlistID];
++        if (cached == nil) {
++            cached = [NSMutableArray array];
++            YTKACEPlaylistItems[playlistID] = cached;
++            YTKACEPlaylistSeen[playlistID] = [NSMutableSet set];
++        }
++        NSMutableSet<NSString *> *seen = YTKACEPlaylistSeen[playlistID];
++        for (NSDictionary *item in found) {
++            NSString *videoID = item[@"videoId"];
++            if ([seen containsObject:videoID]) continue;
++            [seen addObject:videoID];
++            [cached addObject:item];
++        }
++        return [cached copy];
+     }
+-    return [cached copy];
+ }
+ 
+ static IMP OriginalBrowseAppear;
+diff --git a/Tweak/Features/Downloads/SABRDownloader.mm b/Tweak/Features/Downloads/SABRDownloader.mm
+index 48a5970..dff4157 100644
+--- a/Tweak/Features/Downloads/SABRDownloader.mm
++++ b/Tweak/Features/Downloads/SABRDownloader.mm
+@@ -490,7 +490,7 @@ static BOOL YTKACEUMPValue(NSData *data, NSUInteger *offset, uint32_t *result) {
+ void YTKACESABRSetStandaloneClient(NSString *identifier, NSData *clientInfo,
+                                    NSDictionary<NSString *, NSString *> *headers) {
+     if (identifier.length == 0) return;
+-    @synchronized (NSStringFromClass(YTKACESABRDownloader.class)) {
++    @synchronized (YTKACESABRDownloader.class) {
+         if (YTKACESABRStandalone == nil) YTKACESABRStandalone = [NSMutableDictionary dictionary];
+         if (clientInfo == nil) [YTKACESABRStandalone removeObjectForKey:identifier];
+         else YTKACESABRStandalone[identifier] = @{@"client": clientInfo, @"headers": headers ?: @{}};
+@@ -499,31 +499,47 @@ void YTKACESABRSetStandaloneClient(NSString *identifier, NSData *clientInfo,
+ 
+ static NSDictionary *YTKACESABRStandaloneFor(NSString *identifier) {
+     if (identifier.length == 0) return nil;
+-    @synchronized (NSStringFromClass(YTKACESABRDownloader.class)) {
++    @synchronized (YTKACESABRDownloader.class) {
+         return YTKACESABRStandalone[identifier];
+     }
+ }
+ 
+ static NSData *YTKACESABRClientInfo(void) {
++    static NSString *cachedModel;
++    static NSString *cachedSystemVersion;
++    static CGSize cachedPoints;
++    static CGFloat cachedScale;
++    static NSInteger cachedIdiom;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        void (^capture)(void) = ^{
++            UIDevice *device = UIDevice.currentDevice;
++            cachedModel = [device.model copy] ?: @"iOS";
++            cachedSystemVersion = [device.systemVersion copy] ?: @"16.0";
++            cachedPoints = UIScreen.mainScreen.bounds.size;
++            cachedScale = UIScreen.mainScreen.scale;
++            cachedIdiom = device.userInterfaceIdiom == UIUserInterfaceIdiomPad ? 2 : 1;
++        };
++        if (NSThread.isMainThread) capture();
++        else dispatch_sync(dispatch_get_main_queue(), capture);
++    });
+     NSMutableData *data = [NSMutableData data];
+-    UIDevice *device = UIDevice.currentDevice;
+     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+     NSString *version = info[@"CFBundleShortVersionString"] ?: @"21.28.3";
+     NSString *language = NSLocale.preferredLanguages.firstObject ?: @"en-US";
+     NSString *region = NSLocale.currentLocale.countryCode ?: @"US";
+-    CGSize points = UIScreen.mainScreen.bounds.size;
+     YTKACEPBString(data, 12, @"Apple");
+-    YTKACEPBString(data, 13, device.model ?: @"iOS");
++    YTKACEPBString(data, 13, cachedModel);
+     YTKACEPBInteger(data, 16, 5);
+     YTKACEPBString(data, 17, version);
+     YTKACEPBString(data, 18, @"IOS");
+-    YTKACEPBString(data, 19, device.systemVersion ?: @"16.0");
++    YTKACEPBString(data, 19, cachedSystemVersion);
+     YTKACEPBString(data, 21, language);
+     YTKACEPBString(data, 22, region);
+-    YTKACEPBInteger(data, 37, (uint64_t)llround(points.width));
+-    YTKACEPBInteger(data, 38, (uint64_t)llround(points.height));
+-    YTKACEPBInteger(data, 41, (uint64_t)llround(UIScreen.mainScreen.scale));
+-    YTKACEPBInteger(data, 46, device.userInterfaceIdiom == UIUserInterfaceIdiomPad ? 2 : 1);
++    YTKACEPBInteger(data, 37, (uint64_t)llround(cachedPoints.width));
++    YTKACEPBInteger(data, 38, (uint64_t)llround(cachedPoints.height));
++    YTKACEPBInteger(data, 41, (uint64_t)llround(cachedScale));
++    YTKACEPBInteger(data, 46, (uint64_t)cachedIdiom);
+     YTKACEPBString(data, 80, NSTimeZone.localTimeZone.name ?: @"UTC");
+     return data;
+ }
+@@ -840,10 +856,14 @@ - (NSData *)requestBody {
+     if (self.playbackCookie.length != 0) {
+         YTKACEPBBytes(context, 3, self.playbackCookie);
+     }
+-    for (NSNumber *type in self.contexts) {
++    NSDictionary<NSNumber *, NSData *> *contextsSnapshot = nil;
++    @synchronized (self) {
++        contextsSnapshot = [self.contexts copy];
++    }
++    for (NSNumber *type in contextsSnapshot) {
+         NSMutableData *item = [NSMutableData data];
+         YTKACEPBInteger(item, 1, type.unsignedIntegerValue);
+-        YTKACEPBBytes(item, 2, self.contexts[type]);
++        YTKACEPBBytes(item, 2, contextsSnapshot[type]);
+         YTKACEPBBytes(context, 5, item);
+     }
+ 
+@@ -1107,8 +1127,10 @@ - (void)refreshNativeSession:(NSString *)reason {
+         strongSelf.retryCount = 0;
+         strongSelf.stalledRequests = 0;
+         strongSelf.playbackCookie = nil;
+-        [strongSelf.contexts removeAllObjects];
+-        [strongSelf.headers removeAllObjects];
++        @synchronized (strongSelf) {
++            [strongSelf.contexts removeAllObjects];
++            [strongSelf.headers removeAllObjects];
++        }
+         [strongSelf sendRequest];
+     });
+ }
+@@ -1165,8 +1187,10 @@ - (void)refreshTVClient:(NSString *)reason then:(void (^)(BOOL refreshed))next {
+             strongSelf.retryCount = 0;
+             strongSelf.requestNumber = 0;
+             strongSelf.playbackCookie = nil;
+-            [strongSelf.contexts removeAllObjects];
+-            [strongSelf.headers removeAllObjects];
++            @synchronized (strongSelf) {
++                [strongSelf.contexts removeAllObjects];
++                [strongSelf.headers removeAllObjects];
++            }
+             YTKACEDownloadLog(strongSelf.identifier, @"tv client active host=%@",
+                 [NSURL URLWithString:strongSelf.serverURL].host);
+             next(YES);
+@@ -1234,8 +1258,10 @@ - (void)recoverAuthorization:(NSError *)error {
+             strongSelf.retryCount = 0;
+             strongSelf.requestNumber = 0;
+             strongSelf.playbackCookie = nil;
+-            [strongSelf.contexts removeAllObjects];
+-            [strongSelf.headers removeAllObjects];
++            @synchronized (strongSelf) {
++                [strongSelf.contexts removeAllObjects];
++                [strongSelf.headers removeAllObjects];
++            }
+             YTKACEDownloadLog(strongSelf.identifier, @"authorization recovery step=%ld applied host=%@ config=%lu",
+                 (long)strongSelf.authRecoveryStep,
+                 [NSURL URLWithString:strongSelf.serverURL].host,
+@@ -1384,7 +1410,9 @@ - (void)handleContext:(NSData *)data {
+     BOOL send = YTKACEPBIntegerField(data, 4, 0) != 0;
+     NSInteger policy = (NSInteger)YTKACEPBIntegerField(data, 5, 0);
+     if (type.integerValue == 0 || value.length == 0 || !send) return;
+-    if (policy != 2 || self.contexts[type] == nil) self.contexts[type] = value;
++    @synchronized (self) {
++        if (policy != 2 || self.contexts[type] == nil) self.contexts[type] = value;
++    }
+ }
+ 
+ - (void)handleHeader:(NSData *)data {
+@@ -1415,13 +1443,20 @@ - (void)handleHeader:(NSData *)data {
+         header.xtags = YTKACEPBStringField(formatID, 3) ?: header.xtags;
+     }
+     header.data = [NSMutableData data];
+-    if (header.headerID >= 0) self.headers[@(header.headerID)] = header;
++    if (header.headerID >= 0) {
++        @synchronized (self) {
++            self.headers[@(header.headerID)] = header;
++        }
++    }
+ }
+ 
+ - (void)handleMedia:(NSData *)data {
+     if (data.length < 1) return;
+     const uint8_t *bytes = (const uint8_t *)data.bytes;
+-    YTKACESABRHeader *header = self.headers[@(bytes[0])];
++    YTKACESABRHeader *header = nil;
++    @synchronized (self) {
++        header = self.headers[@(bytes[0])];
++    }
+     if (header == nil || data.length == 1) return;
+     [header.data appendData:[data subdataWithRange:NSMakeRange(1, data.length - 1)]];
+ }
+@@ -1430,8 +1465,11 @@ - (void)finishHeader:(NSData *)data {
+     if (data.length < 1) return;
+     const uint8_t *bytes = (const uint8_t *)data.bytes;
+     NSNumber *key = @(bytes[0]);
+-    YTKACESABRHeader *header = self.headers[key];
+-    [self.headers removeObjectForKey:key];
++    YTKACESABRHeader *header = nil;
++    @synchronized (self) {
++        header = self.headers[key];
++        [self.headers removeObjectForKey:key];
++    }
+     YTKACESABRTrack *track = [self trackForItag:header.itag xtags:header.xtags];
+     if (track == nil || header.data.length == 0) {
+         YTKACEDownloadLog(self.identifier,
+@@ -1449,15 +1487,27 @@ - (void)finishHeader:(NSData *)data {
+             header.contentLength);
+         return;
+     }
+-    [track.segments addObject:segmentKey];
+-    if (header.initialization) {
+-        if (!track.initializationWritten) {
+-            [track.handle writeData:header.data];
+-            track.initializationWritten = YES;
++    NSError *writeError = nil;
++    BOOL written = NO;
++    @synchronized (self) {
++        if (self.finished || track.handle == nil) return;
++        [track.segments addObject:segmentKey];
++        if (header.initialization) {
++            if (!track.initializationWritten) {
++                written = [track.handle writeData:header.data error:&writeError];
++                if (written) track.initializationWritten = YES;
++            } else {
++                return;
++            }
++        } else {
++            written = [track.handle writeData:header.data error:&writeError];
+         }
++    }
++    if (!written) {
++        [self fail:writeError ?: [self error:@"Disk write failed during download." code:10]];
+         return;
+     }
+-    [track.handle writeData:header.data];
++    if (header.initialization) return;
+     track.downloadedBytes += (int64_t)header.data.length;
+     track.lastSequence = MAX(track.lastSequence, header.sequence);
+     track.downloadedDuration += MAX(header.duration, 0);
+@@ -1816,9 +1866,14 @@ - (void)finish {
+                                code:8]];
+         return;
+     }
+-    self.finished = YES;
+-    [self.video.handle closeFile];
+-    [self.audio.handle closeFile];
++    @synchronized (self) {
++        if (self.finished) return;
++        self.finished = YES;
++        [self.video.handle closeFile];
++        [self.audio.handle closeFile];
++        self.video.handle = nil;
++        self.audio.handle = nil;
++    }
+     [self.session invalidateAndCancel];
+     YTKACEDownloadLog(self.identifier, @"SABR complete audio=%lld video=%lld",
+         self.audio.downloadedBytes, self.video.downloadedBytes);
+@@ -1828,10 +1883,14 @@ - (void)finish {
+ }
+ 
+ - (void)fail:(NSError *)error {
+-    if (self.finished) return;
+-    self.finished = YES;
+-    [self.video.handle closeFile];
+-    [self.audio.handle closeFile];
++    @synchronized (self) {
++        if (self.finished) return;
++        self.finished = YES;
++        [self.video.handle closeFile];
++        [self.audio.handle closeFile];
++        self.video.handle = nil;
++        self.audio.handle = nil;
++    }
+     [self.session invalidateAndCancel];
+     YTKACEDownloadLog(self.identifier, @"SABR failed code=%ld error=%@",
+         (long)error.code, error.localizedDescription);
+diff --git a/Tweak/Features/Downloads/StreamResolver.mm b/Tweak/Features/Downloads/StreamResolver.mm
+index d4a992e..ad6b5bd 100644
+--- a/Tweak/Features/Downloads/StreamResolver.mm
++++ b/Tweak/Features/Downloads/StreamResolver.mm
+@@ -302,7 +302,9 @@ @implementation YTKACEStreamResolver
+         NSString *key = option.languageLabel.length != 0
+             ? option.languageLabel : YTKACELocalized(@"Original audio");
+         YTKACEStreamOption *current = byLanguage[key];
+-        if (current == nil || option.isDefaultAudio || option.bitrate > current.bitrate) {
++        if (current == nil ||
++            (option.isDefaultAudio && !current.isDefaultAudio) ||
++            (option.isDefaultAudio == current.isDefaultAudio && option.bitrate > current.bitrate)) {
+             byLanguage[key] = option;
+         }
+     }
+diff --git a/Tweak/Features/Downloads/YTKACEAudioPlayerController.mm b/Tweak/Features/Downloads/YTKACEAudioPlayerController.mm
+index 2c0d77f..5c4666e 100644
+--- a/Tweak/Features/Downloads/YTKACEAudioPlayerController.mm
++++ b/Tweak/Features/Downloads/YTKACEAudioPlayerController.mm
+@@ -979,9 +979,11 @@ - (void)selectSleep {
+             NSInteger minute = minutes[index].integerValue;
+             if (minute > 0) {
+                 self.sleepMinutes = minute;
+-                self.sleepTimer = [NSTimer scheduledTimerWithTimeInterval:
+-                    minute * 60.0 target:self selector:@selector(sleepFired)
+-                    userInfo:nil repeats:NO];
++                __weak YTKACEAudioPlayerController *weakSelf = self;
++                self.sleepTimer = [NSTimer scheduledTimerWithTimeInterval:minute * 60.0
++                    repeats:NO block:^(__unused NSTimer *timer) {
++                        [weakSelf sleepFired];
++                    }];
+             }
+             [self refresh];
+         });
+diff --git a/Tweak/Features/Downloads/YTKACEBackupManager.mm b/Tweak/Features/Downloads/YTKACEBackupManager.mm
+index ef4544f..8d745d0 100644
+--- a/Tweak/Features/Downloads/YTKACEBackupManager.mm
++++ b/Tweak/Features/Downloads/YTKACEBackupManager.mm
+@@ -1,4 +1,6 @@
+ #import "YTKACEBackupManager.h"
++#import "DownloadPlaylists.h"
++#import "../../Runtime/Localization.h"
+ #import "DownloadLog.h"
+ #import "../../Runtime/Preferences.h"
+ 
+@@ -553,6 +555,15 @@ static void YTKACERestoreDownloads(NSURL *source, NSURL *destination) {
+         if (directory.boolValue) continue;
+         NSString *relative = YTKACERelativePath(URL, source);
+         NSArray<NSString *> *components = relative.pathComponents;
++        if (components.count != 0 &&
++            [components.lastObject caseInsensitiveCompare:@"Playlists.json"] == NSOrderedSame) {
++            NSURL *target = [destination URLByAppendingPathComponent:@"Playlists.json"];
++            [manager createDirectoryAtURL:destination
++              withIntermediateDirectories:YES attributes:nil error:nil];
++            [manager removeItemAtURL:target error:nil];
++            [manager copyItemAtURL:URL toURL:target error:nil];
++            continue;
++        }
+         NSUInteger categoryIndex = NSNotFound;
+         NSString *category = nil;
+         for (NSUInteger index = 0; index < components.count; index++) {
+@@ -649,8 +660,8 @@ + (void)restoreBackupFromURL:(NSURL *)URL
+         [manager removeItemAtURL:temporary error:nil];
+         dispatch_async(dispatch_get_main_queue(), ^{
+             if (error == nil) {
+-                [NSNotificationCenter.defaultCenter
+-                    postNotificationName:@"YTKACEDownloadLibraryChanged" object:nil];
++                YTKACEResetLocalizationCache();
++                [[YTKACEDownloadPlaylistStore sharedStore] reload];
+             }
+             completion(error);
+         });
+diff --git a/Tweak/Features/Downloads/YTKACEDownloadPlayerController.mm b/Tweak/Features/Downloads/YTKACEDownloadPlayerController.mm
+index d9aa4d1..2749c22 100644
+--- a/Tweak/Features/Downloads/YTKACEDownloadPlayerController.mm
++++ b/Tweak/Features/Downloads/YTKACEDownloadPlayerController.mm
+@@ -790,8 +790,11 @@ - (void)itemDidEnd:(NSNotification *)notification {
+         self.pauseAtEnd = NO;
+         [self pause];
+     } else if (self.repeatMode == 2) {
++        __weak YTKACEDownloadPlaybackSession *weakSelf = self;
+         [self.player seekToTime:kCMTimeZero completionHandler:^(__unused BOOL finished) {
+-            [self play];
++            dispatch_async(dispatch_get_main_queue(), ^{
++                [weakSelf play];
++            });
+         }];
+     } else if (self.autoplayEnabled || self.repeatMode == 1) {
+         [self playNext];
+@@ -815,16 +818,30 @@ - (void)updateNowPlayingInfo {
+         self.currentURL.lastPathComponent.stringByDeletingPathExtension ?: @"YTKACE";
+     NSTimeInterval duration = CMTimeGetSeconds(self.player.currentItem.duration);
+     NSTimeInterval elapsed = CMTimeGetSeconds(self.player.currentTime);
++    static NSURL *lastRetryURL;
++    static NSInteger retryCount;
++    static BOOL retryPending;
+     if (!(isfinite(duration) && duration > 0.0) &&
+         self.player.currentItem.status != AVPlayerItemStatusFailed) {
+-        // The item is still loading. Without a duration the lock screen
+-        // shows --:-- and its scrubber can't be dragged, so try again.
+         NSURL *url = self.currentURL;
+-        __weak YTKACEDownloadPlaybackSession *weakSelf = self;
+-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+-            YTKACEDownloadPlaybackSession *strongSelf = weakSelf;
+-            if ([strongSelf.currentURL isEqual:url]) [strongSelf updateNowPlayingInfo];
+-        });
++        if (![lastRetryURL isEqual:url]) {
++            lastRetryURL = url;
++            retryCount = 0;
++            retryPending = NO;
++        }
++        if (!retryPending && retryCount < 10) {
++            retryPending = YES;
++            retryCount += 1;
++            __weak YTKACEDownloadPlaybackSession *weakSelf = self;
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
++                retryPending = NO;
++                YTKACEDownloadPlaybackSession *strongSelf = weakSelf;
++                if ([strongSelf.currentURL isEqual:url]) [strongSelf updateNowPlayingInfo];
++            });
++        }
++    } else if ([lastRetryURL isEqual:self.currentURL]) {
++        retryCount = 0;
++        retryPending = NO;
+     }
+     if (isfinite(duration) && duration > 0.0) info[MPMediaItemPropertyPlaybackDuration] = @(duration);
+     if (isfinite(elapsed) && elapsed >= 0.0) info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(elapsed);
+@@ -952,13 +969,13 @@ - (void)useLayer:(AVPlayerLayer *)layer owner:(UIView *)owner {
+     self.owner = owner;
+     AVPictureInPictureController *controller =
+         [[AVPictureInPictureController alloc] initWithPlayerLayer:layer];
++    self.controller = controller;
+     controller.delegate = self;
+     if (@available(iOS 14.2, *)) {
+         controller.canStartPictureInPictureAutomaticallyFromInline = self.automatic;
+     }
+     [controller addObserver:self forKeyPath:@"pictureInPicturePossible"
+                     options:NSKeyValueObservingOptionNew context:NULL];
+-    self.controller = controller;
+     static BOOL observing;
+     if (!observing) {
+         observing = YES;
+@@ -1841,6 +1858,7 @@ @interface YTKACEDownloadPlayerController () <UIGestureRecognizerDelegate,
+                                               UIViewControllerTransitioningDelegate>
+ @property(nonatomic, strong) YTKACEDownloadPlaybackSession *session;
+ @property(nonatomic, strong) YTKACEPlayerSurface *playerSurface;
++@property(nonatomic, strong) MPVolumeView *volumeView;
+ @property(nonatomic, strong) UIView *controlsView;
+ @property(nonatomic, strong) UIButton *playButton;
+ @property(nonatomic, strong) UIButton *repeatButton;
+@@ -3019,9 +3037,11 @@ - (void)selectSleepTimer {
+             NSInteger minute = minutes[index].integerValue;
+             if (minute > 0) {
+                 self.sleepMinutes = minute;
+-                self.sleepTimer = [NSTimer scheduledTimerWithTimeInterval:
+-                    minute * 60.0 target:self selector:@selector(sleepTimerFired)
+-                    userInfo:nil repeats:NO];
++                __weak YTKACEDownloadPlayerController *weakSelf = self;
++                self.sleepTimer = [NSTimer scheduledTimerWithTimeInterval:minute * 60.0
++                    repeats:NO block:^(__unused NSTimer *timer) {
++                        [weakSelf sleepTimerFired];
++                    }];
+             }
+             [self refreshControls];
+         });
+@@ -3069,9 +3089,13 @@ - (void)handlePan:(UIPanGestureRecognizer *)gesture {
+                 UIScreen *screen = self.view.window.windowScene.screen ?: UIScreen.mainScreen;
+                 screen.brightness = MAX(0.0, MIN(1.0, screen.brightness + change));
+             } else {
+-                MPVolumeView *volumeView = [MPVolumeView new];
++                if (self.volumeView == nil) {
++                    self.volumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(-200.0, -200.0, 1.0, 1.0)];
++                    self.volumeView.alpha = 0.01;
++                    [self.view addSubview:self.volumeView];
++                }
+                 UISlider *volumeSlider = nil;
+-                for (UIView *view in volumeView.subviews) {
++                for (UIView *view in self.volumeView.subviews) {
+                     if ([view isKindOfClass:UISlider.class]) {
+                         volumeSlider = (UISlider *)view;
+                         break;
+diff --git a/Tweak/Features/Interface/ActionBarModel.mm b/Tweak/Features/Interface/ActionBarModel.mm
+index bf06f78..38d16ae 100644
+--- a/Tweak/Features/Interface/ActionBarModel.mm
++++ b/Tweak/Features/Interface/ActionBarModel.mm
+@@ -482,7 +482,7 @@ static id YTKACEOwnLikeEntity(id entity) {
+     if (ownKey == nil) return nil;
+     id store = [entity respondsToSelector:@selector(entityStore)]
+         ? ((id (*)(id, SEL))objc_msgSend)(entity, @selector(entityStore)) : nil;
+-    id own = ((id (*)(id, SEL, id, id))objc_msgSend)([mutableClass alloc],
++    id own = YTKACE_INIT_FN(id, id, id)([mutableClass alloc],
+         NSSelectorFromString(@"initWithEntityStore:entityKey:"), store, ownKey);
+     if (own == nil) return nil;
+     const int status = ((int (*)(id, SEL))objc_msgSend)(entity, NSSelectorFromString(@"likeStatus"));
+@@ -857,10 +857,10 @@ bool YTKACERewriteChipBar(std::string &model, NSArray<NSString *> *order, NSSet<
+     NSSet *fullscreenHidden;
+     NSSet *fullscreenMenu;
+ };
+-static YTKACEBarPrefs YTKACECurrentBarPrefs;
+ 
+ // Walks down the messages that hold the like button until a bar model.
+-bool YTKACERewriteMessage(std::string &message, int depth, NSArray *order, NSSet *hidden) {
++bool YTKACERewriteMessage(std::string &message, int depth, NSArray *order, NSSet *hidden,
++                          const YTKACEBarPrefs &prefs) {
+     if (depth > 40) return false;
+     std::vector<PBField> fields;
+     if (!PBParse(message, fields)) return false;
+@@ -877,8 +877,8 @@ bool YTKACERewriteMessage(std::string &message, int depth, NSArray *order, NSSet
+             std::string bar = field.bytes;
+             YTKACEBarShape shape = YTKACEFullscreenBarShape;
+             shape.menuItems = [NSSet setWithArray:@[@"Like", @"Dislike", @"Comments", @"Save", @"Share", @"Ask", @"LiveChat"]];
+-            shape.menuNames = YTKACECurrentBarPrefs.fullscreenMenu;
+-            if (YTKACERewriteBar(bar, YTKACECurrentBarPrefs.fullscreenOrder, YTKACECurrentBarPrefs.fullscreenHidden,
++            shape.menuNames = prefs.fullscreenMenu;
++            if (YTKACERewriteBar(bar, prefs.fullscreenOrder, prefs.fullscreenHidden,
+                                  shape)) {
+                 field.bytes = bar;
+                 changed = true;
+@@ -889,7 +889,7 @@ bool YTKACERewriteMessage(std::string &message, int depth, NSArray *order, NSSet
+                 field.bytes = bar;
+                 changed = true;
+             }
+-        } else if (YTKACERewriteMessage(field.bytes, depth + 1, order, hidden)) {
++        } else if (YTKACERewriteMessage(field.bytes, depth + 1, order, hidden, prefs)) {
+             changed = true;
+         }
+     }
+@@ -1055,12 +1055,12 @@ static bool YTKACEDataHasAny(NSData *data, const char *const *markers, size_t co
+         }
+     }
+     NSArray *fullscreenMenu = YTKACEPreferenceObject(@"YTKACE.Preference.Fullscreen.InMenu");
+-    YTKACECurrentBarPrefs = {[fullscreenOrder isKindOfClass:NSArray.class] ? fullscreenOrder : @[], fullscreenHidden,
+-                             [NSSet setWithArray:[fullscreenMenu isKindOfClass:NSArray.class] ? fullscreenMenu : @[]]};
++    YTKACEBarPrefs prefs = {[fullscreenOrder isKindOfClass:NSArray.class] ? fullscreenOrder : @[], fullscreenHidden,
++                            [NSSet setWithArray:[fullscreenMenu isKindOfClass:NSArray.class] ? fullscreenMenu : @[]]};
+     // With nothing moved or hidden this only notes which buttons exist.
+     if (memmem(data.bytes, data.length, marker, sizeof(marker) - 1) == NULL) return data;
+     std::string message((const char *)data.bytes, data.length);
+-    if (!YTKACERewriteMessage(message, 0, order, hidden)) return data;
++    if (!YTKACERewriteMessage(message, 0, order, hidden, prefs)) return data;
+     return [NSData dataWithBytes:message.data() length:message.size()];
+ }
+ 
+diff --git a/Tweak/Features/Interface/CommentGIFs.mm b/Tweak/Features/Interface/CommentGIFs.mm
+index a09c86d..eb88ba8 100644
+--- a/Tweak/Features/Interface/CommentGIFs.mm
++++ b/Tweak/Features/Interface/CommentGIFs.mm
+@@ -12,9 +12,11 @@
+ 
+ NSString * const YTKACECommentGIFsHiddenKey = @"YTKACE.Preference.Overlay.CommentGIFsHidden";
+ 
+-// ASDimension and ASEdgeInsets from Texture.
++// ASDimension and ASEdgeInsets from Texture (9 fields / 144 bytes on arm64).
+ typedef struct { NSInteger unit; CGFloat value; } YTKACEDimension;
+-typedef struct { YTKACEDimension top, left, bottom, right; } YTKACEDimensionInsets;
++typedef struct {
++    YTKACEDimension top, left, bottom, right, start, end, horizontal, vertical, all;
++} YTKACEDimensionInsets;
+ static const NSInteger YTKACEDimensionPoints = 1;
+ 
+ static IMP YTKACEOrigImageSetElement;
+@@ -40,7 +42,7 @@ static void YTKACEImageSetElement(id self, SEL _cmd, id element) {
+         ((void (*)(id, SEL, YTKACEDimension))objc_msgSend)(style, setWidth, zero);
+     }
+     if ([style respondsToSelector:setMargin]) {
+-        YTKACEDimensionInsets none = {zero, zero, zero, zero};
++        YTKACEDimensionInsets none = {zero, zero, zero, zero, zero, zero, zero, zero, zero};
+         ((void (*)(id, SEL, YTKACEDimensionInsets))objc_msgSend)(style, setMargin, none);
+     }
+     SEL setHidden = NSSelectorFromString(@"setHidden:");
+diff --git a/Tweak/Features/Interface/CopyCommentHooks.mm b/Tweak/Features/Interface/CopyCommentHooks.mm
+index cfb9f76..ef09fbb 100644
+--- a/Tweak/Features/Interface/CopyCommentHooks.mm
++++ b/Tweak/Features/Interface/CopyCommentHooks.mm
+@@ -109,7 +109,7 @@ static BOOL YTKACEIsCommentTextToken(NSString *token) {
+     if (ownText.length != 0 && (!exact || YTKACEIsCommentTextToken(token))) {
+         return ownText;
+     }
+-    id node = objc_getAssociatedObject(view, YTKACECommentNodeAssociation);
++    id node = YTKACEGetWeakAssociation(view, YTKACECommentNodeAssociation);
+     if (node == nil) {
+         node = YTKACEObjectMessage(view, @"keepalive_node");
+     }
+@@ -162,7 +162,7 @@ static BOOL YTKACEIsCommentTextToken(NSString *token) {
+         if ([direct isKindOfClass:NSString.class] && direct.length != 0) {
+             return direct;
+         }
+-        id node = objc_getAssociatedObject(candidate, YTKACECommentNodeAssociation);
++        id node = YTKACEGetWeakAssociation(candidate, YTKACECommentNodeAssociation);
+         if (node == nil) node = YTKACEObjectMessage(candidate, @"keepalive_node");
+         for (NSUInteger depth = 0; node != nil && depth < 14; depth++) {
+             NSString *stored = objc_getAssociatedObject(
+@@ -240,8 +240,7 @@ static void YTKACEAttachCommentGesture(UIView *view, id node) {
+         return;
+     }
+     if (node != nil) {
+-        objc_setAssociatedObject(view, YTKACECommentNodeAssociation,
+-                                 node, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        YTKACESetWeakAssociation(view, YTKACECommentNodeAssociation, node);
+     }
+     if (objc_getAssociatedObject(view, YTKACECommentGestureAssociation) != nil) {
+         return;
+@@ -269,12 +268,7 @@ static BOOL YTKACEIsCommentContainer(id node) {
+     if ([identifier isKindOfClass:NSString.class] && identifier.length != 0) {
+         return identifier;
+     }
+-    @try {
+-        id value = [node valueForKey:@"_accessibilityIdentifier"];
+-        return [value isKindOfClass:NSString.class] ? value : nil;
+-    } @catch (__unused NSException *exception) {
+-        return nil;
+-    }
++    return nil;
+ }
+ 
+ static void YTKACEStoreCommentOnContainers(id node, NSString *text) {
+@@ -289,10 +283,23 @@ static void YTKACEStoreCommentOnContainers(id node, NSString *text) {
+         if (!YTKACEIsCommentContainer(container)) continue;
+         objc_setAssociatedObject(container, YTKACEStoredCommentAssociation,
+                                  text, OBJC_ASSOCIATION_COPY_NONATOMIC);
+-        UIView *rendered = YTKACEObjectMessage(container, @"view");
+-        if ([rendered isKindOfClass:UIView.class]) {
+-            objc_setAssociatedObject(rendered, YTKACEStoredCommentAssociation,
+-                                     text, OBJC_ASSOCIATION_COPY_NONATOMIC);
++        if (NSThread.isMainThread) {
++            UIView *rendered = YTKACEObjectMessage(container, @"view");
++            if ([rendered isKindOfClass:UIView.class]) {
++                objc_setAssociatedObject(rendered, YTKACEStoredCommentAssociation,
++                                         text, OBJC_ASSOCIATION_COPY_NONATOMIC);
++            }
++        } else {
++            __weak id weakContainer = container;
++            dispatch_async(dispatch_get_main_queue(), ^{
++                id strongContainer = weakContainer;
++                if (strongContainer == nil) return;
++                UIView *rendered = YTKACEObjectMessage(strongContainer, @"view");
++                if ([rendered isKindOfClass:UIView.class]) {
++                    objc_setAssociatedObject(rendered, YTKACEStoredCommentAssociation,
++                                             text, OBJC_ASSOCIATION_COPY_NONATOMIC);
++                }
++            });
+         }
+         return;
+     }
+@@ -353,12 +360,15 @@ static void YTKACECommentViewSetNode(UIView *receiver, SEL selector, id node) {
+         ((void (*)(id, SEL, id))OriginalCommentViewSetNode)(receiver, selector, node);
+     }
+     YTKACEProfileConsiderDisplayView(receiver, node);
+-    NSString *token = [NSString stringWithFormat:@"%@ %@ %@",
+-        NSStringFromClass(receiver.class) ?: @"",
+-        [receiver description] ?: @"", [node description] ?: @""];
+-    NSString *text = YTKACECommentTextInNode(node, 0);
+-    BOOL tokenMatch = YTKACEIsCommentToken(token);
+-    if (tokenMatch || text.length != 0) {
++    if (node == nil) return;
++    NSString *identifier = receiver.accessibilityIdentifier;
++    NSString *nodeID = YTKACEObjectMessage(node, @"accessibilityIdentifier");
++    BOOL stored = objc_getAssociatedObject(node, YTKACEStoredCommentAssociation) != nil ||
++        objc_getAssociatedObject(node, YTKACECommentTextAssociation) != nil;
++    BOOL tokenMatch = (identifier.length != 0 && YTKACEIsCommentToken(identifier)) ||
++        ([nodeID isKindOfClass:NSString.class] && nodeID.length != 0 && YTKACEIsCommentToken(nodeID)) ||
++        YTKACEIsCommentToken(NSStringFromClass([node class]) ?: @"");
++    if (stored || tokenMatch) {
+         YTKACEAttachCommentGesture(receiver, node);
+     }
+ }
+@@ -367,11 +377,9 @@ static void YTKACECommentUIViewDidMove(UIView *receiver, SEL selector) {
+     if (OriginalCommentUIViewDidMove != NULL) {
+         ((void (*)(id, SEL))OriginalCommentUIViewDidMove)(receiver, selector);
+     }
+-    NSString *token = [NSString stringWithFormat:@"%@ %@ %@",
+-        NSStringFromClass(receiver.class) ?: @"",
+-        receiver.accessibilityIdentifier ?: @"",
+-        [receiver description] ?: @""];
+-    if (YTKACEIsCommentToken(token)) {
++    NSString *identifier = receiver.accessibilityIdentifier;
++    if ((identifier.length != 0 && YTKACEIsCommentToken(identifier)) ||
++        YTKACEIsCommentToken(NSStringFromClass(receiver.class) ?: @"")) {
+         YTKACEAttachCommentGesture(receiver,
+             YTKACEObjectMessage(receiver, @"keepalive_node"));
+     }
+diff --git a/Tweak/Features/Interface/MiscellaneousHooks.mm b/Tweak/Features/Interface/MiscellaneousHooks.mm
+index 48329e3..1335c3a 100644
+--- a/Tweak/Features/Interface/MiscellaneousHooks.mm
++++ b/Tweak/Features/Interface/MiscellaneousHooks.mm
+@@ -408,11 +408,14 @@ static void YTKACECaptionTracksSetter(id receiver, SEL selector, id tracks) {
+         ((void (*)(id, SEL, id))original)(receiver, selector, tracks);
+     }
+     id track = YTKACEPreferredCaptionTrack(tracks);
+-    id previousTrack = objc_getAssociatedObject(
++    NSString *trackKey = track != nil ? YTKACECaptionTrackKey(track) : nil;
++    NSString *previousKey = objc_getAssociatedObject(
+         receiver, YTKACELastCaptionTrackAssociation);
+-    if (previousTrack != track) {
++    BOOL changed = (trackKey == nil && previousKey != nil) ||
++        (trackKey != nil && ![trackKey isEqualToString:previousKey]);
++    if (changed) {
+         objc_setAssociatedObject(receiver, YTKACELastCaptionTrackAssociation,
+-                                 track, OBJC_ASSOCIATION_ASSIGN);
++                                 trackKey, OBJC_ASSOCIATION_COPY_NONATOMIC);
+         YTKACEScheduleCaptionSelection(track);
+     }
+     if (track == nil) {
+diff --git a/Tweak/Features/Interface/NavigationVisibility.mm b/Tweak/Features/Interface/NavigationVisibility.mm
+index 2d7928d..068f1e2 100644
+--- a/Tweak/Features/Interface/NavigationVisibility.mm
++++ b/Tweak/Features/Interface/NavigationVisibility.mm
+@@ -221,17 +221,18 @@ static BOOL YTKACEMatchesAncestorButton(UIView *view, NSString *accessor) {
+ }
+ 
+ static BOOL YTKACENavigationShouldHide(UIView *view) {
+-    if (!YTKACEIsNavigationIcon(view)) return NO;
+     NSString *token = [[NSString stringWithFormat:@"%@ %@ %@",
+                         NSStringFromClass(view.class),
+                         view.accessibilityIdentifier ?: @"",
+                         view.accessibilityLabel ?: @""] lowercaseString];
+     if (YTKACEFeatureEnabled(@"YTKACE.Preference.Navigation.AccountHidden") &&
++        YTKACEInsideRightNavigation(view) &&
+         ([token containsString:@"account"] ||
+          [token containsString:@"avatar"] ||
+          [token containsString:@"profile"])) {
+         return YES;
+     }
++    if (!YTKACEIsNavigationIcon(view)) return NO;
+     if (YTKACEFeatureEnabled(@"YTKACE.Preference.Navigation.SearchHidden") &&
+         [token containsString:@"search"]) {
+         return YES;
+diff --git a/Tweak/Features/Interface/ProfilePictureViewer.mm b/Tweak/Features/Interface/ProfilePictureViewer.mm
+index f1fa119..ee19172 100644
+--- a/Tweak/Features/Interface/ProfilePictureViewer.mm
++++ b/Tweak/Features/Interface/ProfilePictureViewer.mm
+@@ -1,4 +1,5 @@
+ #import "../../YTKACE.h"
++#import "../../Runtime/Hooking.h"
+ #import "../../Runtime/Preferences.h"
+ #import "../../UI/Notice.h"
+ 
+@@ -513,7 +514,7 @@ - (void)avatarNodeHeld:(UILongPressGestureRecognizer *)gesture {
+         return;
+     }
+     UIView *view = gesture.view;
+-    id node = objc_getAssociatedObject(view, YTKACEAvatarNodeAssociation);
++    id node = YTKACEGetWeakAssociation(view, YTKACEAvatarNodeAssociation);
+     if (node == nil) node = YTKACEAvatarValue(view, @"keepalive_node");
+ 
+     if (YTKACEAvatarURLString(node) == nil) return;
+@@ -526,12 +527,15 @@ - (void)avatarNodeHeld:(UILongPressGestureRecognizer *)gesture {
+ @end
+ 
+ void YTKACEProfileConsiderDisplayView(UIView *view, id node) {
+-    if (view == nil || !YTKACEFeatureEnabled(@"YTKACE.Preference.Profiles.Preview")) return;
+-    if (![[view description] containsString:@"ELMImageNode-View"]) return;
+-    if (node != nil) {
+-        objc_setAssociatedObject(view, YTKACEAvatarNodeAssociation, node,
+-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    if (view == nil || node == nil || !YTKACEFeatureEnabled(@"YTKACE.Preference.Profiles.Preview")) return;
++    static Class imageNodeClass;
++    if (imageNodeClass == Nil) imageNodeClass = NSClassFromString(@"ELMImageNode");
++    if (imageNodeClass != Nil ? ![node isKindOfClass:imageNodeClass]
++                              : ![NSStringFromClass([node class]) containsString:@"ImageNode"]) {
++        return;
+     }
++    YTKACESetWeakAssociation(view, YTKACEAvatarNodeAssociation, node);
++    if (YTKACEAvatarURLString(node) == nil) return;
+     if (objc_getAssociatedObject(view, YTKACEAvatarViewGestureAssociation) != nil) {
+         return;
+     }
+diff --git a/Tweak/Features/Interface/ReturnDislike.mm b/Tweak/Features/Interface/ReturnDislike.mm
+index 461b6c4..53738ec 100644
+--- a/Tweak/Features/Interface/ReturnDislike.mm
++++ b/Tweak/Features/Interface/ReturnDislike.mm
+@@ -50,8 +50,10 @@ int32_t unum_formatDouble(const void *format, double number, uint16_t *result,
+ 
+ static NSString *YTKACECompactNumber(double value) {
+     static void *format;
++    static NSObject *lock;
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
++        lock = [NSObject new];
+         NSString *language = NSBundle.mainBundle.preferredLocalizations.firstObject ?: @"en";
+         NSString *locale = [NSLocale canonicalLocaleIdentifierFromString:language];
+         int status = 0;
+@@ -62,7 +64,10 @@ int32_t unum_formatDouble(const void *format, double number, uint16_t *result,
+     if (format == NULL) return nil;
+     uint16_t buffer[64];
+     int status = 0;
+-    int32_t length = unum_formatDouble(format, value, buffer, 64, NULL, &status);
++    int32_t length = 0;
++    @synchronized (lock) {
++        length = unum_formatDouble(format, value, buffer, 64, NULL, &status);
++    }
+     if (status > 0 || length <= 0 || length > 64) return nil;
+     return [NSString stringWithCharacters:buffer length:(NSUInteger)length];
+ }
+@@ -411,6 +416,7 @@ static void YTKACERollingPrepare(id receiver, SEL selector) {
+ static CGSize YTKACERollingSize(id receiver, SEL selector, CGSize constrained) {
+     CGSize size = OriginalRollingSize != NULL
+         ? ((CGSize (*)(id, SEL, CGSize))OriginalRollingSize)(receiver, selector, constrained) : CGSizeZero;
++    if (!NSThread.isMainThread) return size;
+     if (YTKACEMetaLikesApply(receiver)) {
+         UIView *likes = YTKACEDislikeGet(receiver, @"rollingNumberView");
+         CGSize fit = [likes sizeThatFits:constrained];
+@@ -583,7 +589,7 @@ static void YTKACEDislikeShow(UIView *dislikeView, NSNumber *count) {
+             return;
+         }
+         @try {
+-            number = ((id (*)(id, SEL, id, id))objc_msgSend)([numberClass alloc], init, element, context);
++            number = YTKACE_INIT_FN(id, id, id)([numberClass alloc], init, element, context);
+         } @catch (__unused NSException *exception) {
+             return;
+         }
+@@ -722,8 +728,8 @@ static id YTKACEShortsDislikeInsert(id rail) {
+         return node;
+     }
+     UIView *(^block)(void) = ^UIView *{ return YTKACEShortsDislikeMakeView(); };
+-    node = ((id (*)(id, SEL, id))objc_msgSend)([YTKACEShortsDislikeNodeClass() alloc],
+-                                               NSSelectorFromString(@"initWithViewBlock:"), block);
++    node = YTKACE_INIT_FN(id, id)([YTKACEShortsDislikeNodeClass() alloc],
++                                  NSSelectorFromString(@"initWithViewBlock:"), block);
+     if (node == nil) return nil;
+     ((void (*)(id, SEL))objc_msgSend)(node, NSSelectorFromString(@"enableYoga"));
+     objc_setAssociatedObject(rail, YTKACEShortsDislikeNodeAssociation, node, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+@@ -828,7 +834,12 @@ static void YTKACEDislikeFetch(NSString *videoID) {
+         id dislikes = [json isKindOfClass:NSDictionary.class] ? json[@"dislikes"] : nil;
+         YTKACEDebugLog(@"ryd", @"fetch video=%@ status=%ld dislikes=%@ error=%@", videoID,
+                        (long)[(NSHTTPURLResponse *)response statusCode], dislikes, error.localizedDescription ?: @"-");
+-        if (![dislikes isKindOfClass:NSNumber.class]) return;
++        if (![dislikes isKindOfClass:NSNumber.class]) {
++            @synchronized (YTKACEDislikeWaiting) {
++                [YTKACEDislikeWaiting removeObjectForKey:videoID];
++            }
++            return;
++        }
+         [YTKACEDislikeCounts setObject:dislikes forKey:videoID];
+         dispatch_async(dispatch_get_main_queue(), ^{
+             for (UIView *stat in YTKACEStatViews.allObjects) YTKACEStatSetCount(stat);
+diff --git a/Tweak/Features/Navigation/GlassChrome.mm b/Tweak/Features/Navigation/GlassChrome.mm
+index 2c01d55..bc51dbe 100644
+--- a/Tweak/Features/Navigation/GlassChrome.mm
++++ b/Tweak/Features/Navigation/GlassChrome.mm
+@@ -543,10 +543,10 @@ static void YTKACEHeaderMoveToWindow(UIView *receiver, SEL selector) {
+ }
+ 
+ static BOOL YTKACEMirrorIcon(UIView *button, UIVisualEffectView *glass) {
+-    UIImageView *icon = objc_getAssociatedObject(button, YTKACEMirroredIconAssociation);
++    UIImageView *icon = YTKACEGetWeakAssociation(button, YTKACEMirroredIconAssociation);
+     if (icon == nil || icon.superview == nil || ![icon isDescendantOfView:button]) {
+         icon = YTKACEFindIcon(button, glass);
+-        objc_setAssociatedObject(button, YTKACEMirroredIconAssociation, icon, OBJC_ASSOCIATION_ASSIGN);
++        YTKACESetWeakAssociation(button, YTKACEMirroredIconAssociation, icon);
+     }
+     UIImageView *mirror = objc_getAssociatedObject(button, YTKACEMirrorAssociation);
+     if (icon == nil) {
+@@ -677,7 +677,7 @@ static void YTKACEGlassInsideButton(UIView *button, CGFloat side) {
+ static void YTKACEClearInsideGlass(UIView *button) {
+     UIView *glass = objc_getAssociatedObject(button, YTKACEInsideGlassAssociation);
+     [glass removeFromSuperview];
+-    UIImageView *icon = objc_getAssociatedObject(button, YTKACEMirroredIconAssociation);
++    UIImageView *icon = YTKACEGetWeakAssociation(button, YTKACEMirroredIconAssociation);
+     icon.alpha = 1.0;
+ }
+ 
+@@ -939,7 +939,10 @@ static void YTKACETopDidAddSubview(UIView *receiver, SEL selector, UIView *subvi
+     }
+     if ([subview isKindOfClass:UIVisualEffectView.class]) return;
+     __weak UIView *weakRow = receiver;
+-    dispatch_async(dispatch_get_main_queue(), ^{ YTKACETopLayout(weakRow, NULL); });
++    dispatch_async(dispatch_get_main_queue(), ^{
++        UIView *row = weakRow;
++        if (row != nil) YTKACETopLayout(row, NULL);
++    });
+ }
+ 
+ static void YTKACETopSetFrame(UIView *receiver, SEL selector, CGRect frame) {
+@@ -947,7 +950,10 @@ static void YTKACETopSetFrame(UIView *receiver, SEL selector, CGRect frame) {
+     if (OriginalTopSetFrame != NULL) ((void (*)(id, SEL, CGRect))OriginalTopSetFrame)(receiver, selector, frame);
+     if (CGSizeEqualToSize(before, receiver.bounds.size)) return;
+     __weak UIView *weakRow = receiver;
+-    dispatch_async(dispatch_get_main_queue(), ^{ YTKACETopLayout(weakRow, NULL); });
++    dispatch_async(dispatch_get_main_queue(), ^{
++        UIView *row = weakRow;
++        if (row != nil) YTKACETopLayout(row, NULL);
++    });
+ }
+ 
+ static void YTKACETopMoveToSuperview(UIView *receiver, SEL selector) {
+diff --git a/Tweak/Features/Navigation/GlassSheets.mm b/Tweak/Features/Navigation/GlassSheets.mm
+index 5091f0a..99b9060 100644
+--- a/Tweak/Features/Navigation/GlassSheets.mm
++++ b/Tweak/Features/Navigation/GlassSheets.mm
+@@ -1691,18 +1691,19 @@ static BOOL YTKACEPresentNativeMenuForSheet(UIViewController *sheet, UIView *sou
+     void (^check)(void) = ^{
+         UIViewController *card = weakSheet;
+         YTKACENativeMenuButton *strong = weakButton;
+-        if (card == nil || strong == nil || strong.picked) return;
+-        if ([NSStringFromClass(card.presentedViewController.class) hasPrefix:@"_UIContextMenu"]) return;
++        if (card == nil || strong == nil || strong.picked) { verify = nil; return; }
++        if ([NSStringFromClass(card.presentedViewController.class) hasPrefix:@"_UIContextMenu"]) { verify = nil; return; }
+         // iOS may present the menu from another controller (Shorts' comments): any menu on screen counts.
+         for (UIWindow *each in strong.window.windowScene.windows ?: @[]) {
+             UIView *shown = YTKACEFindViewOfClass(each, @"_UIContextMenuView");
+-            if (shown != nil && shown.window != nil && CGRectGetWidth(shown.bounds) > 40.0) return;
++            if (shown != nil && shown.window != nil && CGRectGetWidth(shown.bounds) > 40.0) { verify = nil; return; }
+         }
+         if (++tries <= 2) {
+             ((void (*)(id, SEL, CGPoint))objc_msgSend)(strong.contextMenuInteraction, present, location);
+-            verify();
++            if (verify != nil) verify();
+             return;
+         }
++        verify = nil;
+         strong.card = nil;
+         [strong removeFromSuperview];
+         card.view.alpha = 1.0;
+diff --git a/Tweak/Features/Navigation/TabBarHooks.mm b/Tweak/Features/Navigation/TabBarHooks.mm
+index 5cbe1d1..bb86907 100644
+--- a/Tweak/Features/Navigation/TabBarHooks.mm
++++ b/Tweak/Features/Navigation/TabBarHooks.mm
+@@ -2209,7 +2209,7 @@ static void YTKACELensSetBool(id lens, NSString *name, BOOL value) {
+     BOOL native = selectionClass != Nil && [selectionClass isSubclassOfClass:UIView.class];
+     UIView *resting = native ? [selectionClass new] : [UIView new];
+     if (!native) resting.backgroundColor = YTKACEPillColor();
+-    UIView *lens = ((id (*)(id, SEL, id))objc_msgSend)([lensClass alloc], initSelector, resting);
++    UIView *lens = YTKACE_INIT_FN(id, id)([lensClass alloc], initSelector, resting);
+     if (![lens isKindOfClass:UIView.class]) return nil;
+     YTKACELensSetObject(lens, @"setLiftedContainerView:", bar);
+     YTKACELensSetInteger(lens, @"setLiftedContentMode:", 1);
+diff --git a/Tweak/Features/Onboarding/FirstLaunch.mm b/Tweak/Features/Onboarding/FirstLaunch.mm
+index 8a52a5f..5ba5f19 100644
+--- a/Tweak/Features/Onboarding/FirstLaunch.mm
++++ b/Tweak/Features/Onboarding/FirstLaunch.mm
+@@ -458,6 +458,7 @@ - (void)startCastRequest {
+         dispatch_get_main_queue(), ^{
+             [self.browser stop];
+             self.browser = nil;
++            YTKACEFirstLaunchInstance = nil;
+         });
+ }
+ 
+@@ -493,9 +494,21 @@ - (void)showLater {
+ 
+ - (void)show {
+     // A system prompt, such as the one sign-in raises, leaves the app inactive.
++    // Wait for DidBecomeActive instead of polling every 500ms in the background.
+     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+         self.watcher.lastTouch = CACurrentMediaTime();
+-        [self showLater];
++        __block id observer = nil;
++        observer = [NSNotificationCenter.defaultCenter
++            addObserverForName:UIApplicationDidBecomeActiveNotification
++                        object:nil
++                         queue:NSOperationQueue.mainQueue
++                    usingBlock:^(__unused NSNotification *note) {
++                        if (observer != nil) {
++                            [NSNotificationCenter.defaultCenter removeObserver:observer];
++                            observer = nil;
++                        }
++                        [self showLater];
++                    }];
+         return;
+     }
+     UIWindow *window = YTKACEFirstLaunchWindow();
+@@ -503,10 +516,22 @@ - (void)show {
+     if (presenter == nil || presenter.view.window == nil) {
+         self.attempts += 1;
+         if (self.attempts < 20) [self showLater];
++        else {
++            [self.watcher.view removeGestureRecognizer:self.watcher];
++            self.watcher = nil;
++            YTKACEFirstLaunchInstance = nil;
++        }
+         return;
+     }
+     if ([self busyInWindow:window]) {
+-        [self showLater];
++        self.attempts += 1;
++        if (self.attempts < 240) {
++            [self showLater];
++        } else {
++            [self.watcher.view removeGestureRecognizer:self.watcher];
++            self.watcher = nil;
++            YTKACEFirstLaunchInstance = nil;
++        }
+         return;
+     }
+     [self.watcher.view removeGestureRecognizer:self.watcher];
+diff --git a/Tweak/Features/Playback/ChallengeSolver.mm b/Tweak/Features/Playback/ChallengeSolver.mm
+index a1bb48a..9d86754 100644
+--- a/Tweak/Features/Playback/ChallengeSolver.mm
++++ b/Tweak/Features/Playback/ChallengeSolver.mm
+@@ -95,8 +95,10 @@
+     if (match == nil) return URLString;
+     NSString *challenge = [URLString substringWithRange:[match rangeAtIndex:2]].stringByRemovingPercentEncoding;
+     NSString *solved = YTKACESolveChallenges(playerID, playerJS, @"n", @[challenge ?: @""])[challenge];
+-    if (solved.length == 0) return URLString;
+-    NSString *encoded = [solved stringByAddingPercentEncodingWithAllowedCharacters:
+-                         NSCharacterSet.URLQueryAllowedCharacterSet];
++    if (![solved isKindOfClass:NSString.class] || solved.length == 0) return URLString;
++    NSMutableCharacterSet *allowed = [NSCharacterSet.URLQueryAllowedCharacterSet mutableCopy];
++    [allowed removeCharactersInString:@"&=+#?"];
++    NSString *encoded = [solved stringByAddingPercentEncodingWithAllowedCharacters:allowed];
++    if (encoded.length == 0) return URLString;
+     return [URLString stringByReplacingCharactersInRange:[match rangeAtIndex:2] withString:encoded];
+ }
+diff --git a/Tweak/Features/Playback/NotchSafeVideo.mm b/Tweak/Features/Playback/NotchSafeVideo.mm
+index b5718b9..358bf44 100644
+--- a/Tweak/Features/Playback/NotchSafeVideo.mm
++++ b/Tweak/Features/Playback/NotchSafeVideo.mm
+@@ -249,12 +249,13 @@ static void YTKACEHookVideoClass(Class cls) {
+     Method method = class_getInstanceMethod(cls, selector);
+     if (method == NULL) return;
+     IMP original = method_getImplementation(method);
++    if (original == (IMP)YTKACEVideoSetFrame) return;
++    [YTKACEVideoSetFrameOriginals setObject:[NSValue valueWithPointer:(const void *)original] forKey:cls];
+     if (!class_addMethod(cls, selector, (IMP)YTKACEVideoSetFrame, method_getTypeEncoding(method))) {
+         Method own = class_getInstanceMethod(cls, selector);
+         if (method_getImplementation(own) == (IMP)YTKACEVideoSetFrame) return;
+         method_setImplementation(own, (IMP)YTKACEVideoSetFrame);
+     }
+-    [YTKACEVideoSetFrameOriginals setObject:[NSValue valueWithPointer:(const void *)original] forKey:cls];
+     YTKACEDebugLog(@"notch", @"hooked %@", NSStringFromClass(cls));
+ }
+ 
+diff --git a/Tweak/Features/Playback/PiPControls.mm b/Tweak/Features/Playback/PiPControls.mm
+index d419011..9d8f57c 100644
+--- a/Tweak/Features/Playback/PiPControls.mm
++++ b/Tweak/Features/Playback/PiPControls.mm
+@@ -249,6 +249,8 @@ - (void)stopObservingItem {
+ - (void)clearPlayer {
+     self.polling = NO;
+     [self stopObservingItem];
++    self.controller.delegate = nil;
++    self.controller = nil;
+     [self.player pause];
+     [self.playerView removeFromSuperview];
+     self.playerView = nil;
+@@ -427,23 +429,29 @@ - (void)observeValueForKeyPath:(NSString *)keyPath
+                        context:(void *)context {
+     (void)change;
+     (void)context;
+-    if (object != self.playerItem || ![keyPath isEqualToString:@"status"]) {
++    if (![keyPath isEqualToString:@"status"]) {
+         return;
+     }
+-    if (self.playerItem.status == AVPlayerItemStatusReadyToPlay) {
+-        if (!self.polling) {
+-            self.polling = YES;
+-            [self startPiPWithAttempts:10];
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (object != self.playerItem) {
++            return;
+         }
+-    } else if (self.playerItem.status == AVPlayerItemStatusFailed) {
+-        NSString *reason = self.playerItem.error.localizedDescription ?: @"Playback failed.";
+-        [self showError:reason];
+-        [self clearPlayer];
+-        [self resumeYouTubePlayer];
+-    }
++        if (self.playerItem.status == AVPlayerItemStatusReadyToPlay) {
++            if (!self.polling) {
++                self.polling = YES;
++                [self startPiPWithAttempts:10];
++            }
++        } else if (self.playerItem.status == AVPlayerItemStatusFailed) {
++            NSString *reason = self.playerItem.error.localizedDescription ?: @"Playback failed.";
++            [self showError:reason];
++            [self clearPlayer];
++            [self resumeYouTubePlayer];
++        }
++    });
+ }
+ 
+ - (void)startPiPWithAttempts:(NSInteger)attempts {
++    if (!self.polling) return;
+     if (self.controller.isPictureInPicturePossible) {
+         self.polling = NO;
+         [self hideLoading];
+@@ -462,9 +470,10 @@ - (void)startPiPWithAttempts:(NSInteger)attempts {
+         [self resumeYouTubePlayer];
+         return;
+     }
++    __weak __typeof__(self) weakSelf = self;
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+-        [self startPiPWithAttempts:attempts - 1];
++        [weakSelf startPiPWithAttempts:attempts - 1];
+     });
+ }
+ 
+diff --git a/Tweak/Features/Playback/PlaybackFixHooks.mm b/Tweak/Features/Playback/PlaybackFixHooks.mm
+index b17beb6..ae41c65 100644
+--- a/Tweak/Features/Playback/PlaybackFixHooks.mm
++++ b/Tweak/Features/Playback/PlaybackFixHooks.mm
+@@ -118,10 +118,9 @@ static BOOL YTKACEReloadPlayer(id pvc, NSString *stage) {
+                        contextClass != Nil);
+         return NO;
+     }
+-    id allocated = [contextClass alloc];
+-    if (![allocated respondsToSelector:contextInit]) return NO;
+-    id context = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(
+-        allocated, contextInit, YES, YES);
++    if (![contextClass instancesRespondToSelector:contextInit]) return NO;
++    id context = YTKACE_INIT_FN(id, BOOL, BOOL)(
++        [contextClass alloc], contextInit, YES, YES);
+     if (context == nil) return NO;
+     id media = ((id (*)(id, SEL))objc_msgSend)(video, mediaGetter);
+     ((void (*)(id, SEL, id, id))objc_msgSend)(video, reloadSel, media, context);
+@@ -507,6 +506,7 @@ static void YTKACEHandleError(id receiver, SEL selector, id error) {
+                                 gEmergencyCheckRunning = false;
+                             });
+                         } else {
++                            gIsTimeToRetry = NO;
+                             YTKACEDownloadLog(@"fix", @"emergency check busy");
+                         }
+                     });
+diff --git a/Tweak/Features/Playback/PlayerGlass.mm b/Tweak/Features/Playback/PlayerGlass.mm
+index a2989de..61b1338 100644
+--- a/Tweak/Features/Playback/PlayerGlass.mm
++++ b/Tweak/Features/Playback/PlayerGlass.mm
+@@ -449,7 +449,7 @@ - (void)tapped:(UITapGestureRecognizer *)recognizer {
+     Class portalClass = NSClassFromString(@"_UIPortalView");
+     SEL init = NSSelectorFromString(@"initWithSourceView:");
+     if (portalClass == Nil || ![portalClass instancesRespondToSelector:init]) return nil;
+-    UIView *portal = ((id (*)(id, SEL, id))objc_msgSend)([portalClass alloc], init, source);
++    UIView *portal = YTKACE_INIT_FN(id, id)([portalClass alloc], init, source);
+     @try {
+         [portal setValue:@YES forKey:@"hidesSourceView"];
+         [portal setValue:@YES forKey:@"matchesAlpha"];
+diff --git a/Tweak/Features/Playback/ProgressBarStyle.mm b/Tweak/Features/Playback/ProgressBarStyle.mm
+index 9b87a1b..5665f5f 100644
+--- a/Tweak/Features/Playback/ProgressBarStyle.mm
++++ b/Tweak/Features/Playback/ProgressBarStyle.mm
+@@ -59,7 +59,14 @@ static void YTKACERelayoutBars(UIView *view, NSUInteger depth) {
+     }
+ }
+ 
+-static void YTKACEProgressSyncGeneration(void) {
++static NSObject *YTKACEProgressCacheLock(void) {
++    static NSObject *lock;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ lock = [NSObject new]; });
++    return lock;
++}
++
++static void YTKACEProgressSyncGenerationLocked(void) {
+     static dispatch_once_t observerToken;
+     dispatch_once(&observerToken, ^{
+         [NSNotificationCenter.defaultCenter
+@@ -69,7 +76,9 @@ static void YTKACEProgressSyncGeneration(void) {
+                     usingBlock:^(NSNotification *note) {
+             NSString *key = note.userInfo[@"key"];
+             if (![key hasPrefix:@"YTKACE.Preference.Progress."]) return;
+-            YTKACEProgressGeneration++;
++            @synchronized (YTKACEProgressCacheLock()) {
++                YTKACEProgressGeneration++;
++            }
+             for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                 if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                 for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+@@ -87,22 +96,26 @@ static void YTKACEProgressSyncGeneration(void) {
+ }
+ 
+ static NSInteger YTKACEProgressStyle(void) {
+-    YTKACEProgressSyncGeneration();
+-    if (YTKACEStyleCache >= 0) return YTKACEStyleCache;
+-    id value = YTKACEPreferenceObject(YTKACEProgressStyleKey);
+-    YTKACEStyleCache =
+-        [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : 0;
+-    return YTKACEStyleCache;
++    @synchronized (YTKACEProgressCacheLock()) {
++        YTKACEProgressSyncGenerationLocked();
++        if (YTKACEStyleCache >= 0) return YTKACEStyleCache;
++        id value = YTKACEPreferenceObject(YTKACEProgressStyleKey);
++        YTKACEStyleCache =
++            [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : 0;
++        return YTKACEStyleCache;
++    }
+ }
+ 
+ static UIColor *YTKACEStoredColor(NSString *key, UIColor *fallback) {
+-    YTKACEProgressSyncGeneration();
+-    UIColor *hit = YTKACEColorCache[key];
+-    if (hit != nil) return hit;
+-    UIColor *value = YTKACEProgressColorFromHex(YTKACEPreferenceObject(key), fallback);
+-    if (YTKACEColorCache == nil) YTKACEColorCache = [NSMutableDictionary dictionary];
+-    if (value != nil) YTKACEColorCache[key] = value;
+-    return value;
++    @synchronized (YTKACEProgressCacheLock()) {
++        YTKACEProgressSyncGenerationLocked();
++        UIColor *hit = YTKACEColorCache[key];
++        if (hit != nil) return hit;
++        UIColor *value = YTKACEProgressColorFromHex(YTKACEPreferenceObject(key), fallback);
++        if (YTKACEColorCache == nil) YTKACEColorCache = [NSMutableDictionary dictionary];
++        if (value != nil) YTKACEColorCache[key] = value;
++        return value;
++    }
+ }
+ 
+ static UIColor *YTKACEMainColor(void) {
+@@ -141,8 +154,10 @@ static NSInteger YTKACEProgressStyle(void) {
+     UIColor *highlight = YTKACEStoredColor(YTKACEProgressGradientColorKey, main);
+     NSString *stripKey = [NSString stringWithFormat:@"%.0f|%.0f|%@|%@",
+                           width, height, main, highlight];
+-    UIImage *cachedStrip = YTKACEStripCache[stripKey];
+-    if (cachedStrip != nil) return cachedStrip;
++    @synchronized (YTKACEProgressCacheLock()) {
++        UIImage *cachedStrip = YTKACEStripCache[stripKey];
++        if (cachedStrip != nil) return cachedStrip;
++    }
+     CGSize size = CGSizeMake(MAX(width, 1.0), MAX(height, 1.0));
+     UIGraphicsImageRenderer *renderer =
+         [[UIGraphicsImageRenderer alloc] initWithSize:size];
+@@ -157,9 +172,11 @@ static NSInteger YTKACEProgressStyle(void) {
+         CGGradientRelease(gradient);
+         CGColorSpaceRelease(space);
+     }];
+-    if (YTKACEStripCache == nil) YTKACEStripCache = [NSMutableDictionary dictionary];
+-    if (YTKACEStripCache.count > 24) [YTKACEStripCache removeAllObjects];
+-    YTKACEStripCache[stripKey] = strip;
++    @synchronized (YTKACEProgressCacheLock()) {
++        if (YTKACEStripCache == nil) YTKACEStripCache = [NSMutableDictionary dictionary];
++        if (YTKACEStripCache.count > 24) [YTKACEStripCache removeAllObjects];
++        YTKACEStripCache[stripKey] = strip;
++    }
+     return strip;
+ }
+ 
+@@ -182,8 +199,10 @@ static NSInteger YTKACEProgressStyle(void) {
+     }
+     NSString *key = [NSString stringWithFormat:@"fill|%.0f|%.0f|%ld|%@|%@",
+                      size.width, size.height, (long)style, start, end];
+-    UIImage *cached = YTKACEStripCache[key];
+-    if (cached != nil) return cached;
++    @synchronized (YTKACEProgressCacheLock()) {
++        UIImage *cached = YTKACEStripCache[key];
++        if (cached != nil) return cached;
++    }
+     UIGraphicsImageRenderer *renderer =
+         [[UIGraphicsImageRenderer alloc] initWithSize:size];
+     UIImage *image = [renderer imageWithActions:
+@@ -198,9 +217,11 @@ static NSInteger YTKACEProgressStyle(void) {
+         CGGradientRelease(gradient);
+         CGColorSpaceRelease(space);
+     }];
+-    if (YTKACEStripCache == nil) YTKACEStripCache = [NSMutableDictionary dictionary];
+-    if (YTKACEStripCache.count > 40) [YTKACEStripCache removeAllObjects];
+-    YTKACEStripCache[key] = image;
++    @synchronized (YTKACEProgressCacheLock()) {
++        if (YTKACEStripCache == nil) YTKACEStripCache = [NSMutableDictionary dictionary];
++        if (YTKACEStripCache.count > 40) [YTKACEStripCache removeAllObjects];
++        YTKACEStripCache[key] = image;
++    }
+     return image;
+ }
+ 
+@@ -233,8 +254,10 @@ static NSInteger YTKACEProgressStyle(void) {
+ 
+     NSString *patternKey = [NSString stringWithFormat:@"%.0f|%.0f|%.0f|%.0f",
+                             offset, viewWidth, height, barWidth];
+-    UIColor *cachedPattern = YTKACEPatternCache[patternKey];
+-    if (cachedPattern != nil) return cachedPattern;
++    @synchronized (YTKACEProgressCacheLock()) {
++        UIColor *cachedPattern = YTKACEPatternCache[patternKey];
++        if (cachedPattern != nil) return cachedPattern;
++    }
+     CGFloat scale = UIScreen.mainScreen.scale;
+     UIImage *full = YTKACEGradientStrip(barWidth, height);
+     CGRect crop = CGRectMake(offset * scale, 0.0,
+@@ -246,9 +269,11 @@ static NSInteger YTKACEProgressStyle(void) {
+                                   orientation:UIImageOrientationUp];
+     CGImageRelease(slice);
+     UIColor *pattern = [UIColor colorWithPatternImage:tile];
+-    if (YTKACEPatternCache == nil) YTKACEPatternCache = [NSMutableDictionary dictionary];
+-    if (YTKACEPatternCache.count > 96) [YTKACEPatternCache removeAllObjects];
+-    YTKACEPatternCache[patternKey] = pattern;
++    @synchronized (YTKACEProgressCacheLock()) {
++        if (YTKACEPatternCache == nil) YTKACEPatternCache = [NSMutableDictionary dictionary];
++        if (YTKACEPatternCache.count > 96) [YTKACEPatternCache removeAllObjects];
++        YTKACEPatternCache[patternKey] = pattern;
++    }
+     return pattern;
+ }
+ 
+@@ -579,8 +604,10 @@ static CGFloat YTKACEThumbTrackWidth(id node, CGFloat fillWidth,
+                               width, height, trackWidth, YTKACEMainColor(),
+                               YTKACEStoredColor(YTKACEProgressGradientColorKey,
+                                                 YTKACEMainColor())];
+-        UIImage *cachedSlice = YTKACEStripCache[sliceKey];
+-        if (cachedSlice != nil) return cachedSlice;
++        @synchronized (YTKACEProgressCacheLock()) {
++            UIImage *cachedSlice = YTKACEStripCache[sliceKey];
++            if (cachedSlice != nil) return cachedSlice;
++        }
+         UIImage *full = YTKACEGradientStrip(trackWidth, height);
+         CGFloat scale = full.scale;
+         CGImageRef cropped = CGImageCreateWithImageInRect(
+@@ -590,18 +617,22 @@ static CGFloat YTKACEThumbTrackWidth(id node, CGFloat fillWidth,
+                                              scale:scale
+                                        orientation:UIImageOrientationUp];
+         CGImageRelease(cropped);
+-        if (YTKACEStripCache == nil) YTKACEStripCache = [NSMutableDictionary dictionary];
+-        if (YTKACEStripCache.count > 24) [YTKACEStripCache removeAllObjects];
+         objc_setAssociatedObject(slice, YTKACEThumbGeneratedAssociation, @YES,
+                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+-        YTKACEStripCache[sliceKey] = slice;
++        @synchronized (YTKACEProgressCacheLock()) {
++            if (YTKACEStripCache == nil) YTKACEStripCache = [NSMutableDictionary dictionary];
++            if (YTKACEStripCache.count > 24) [YTKACEStripCache removeAllObjects];
++            YTKACEStripCache[sliceKey] = slice;
++        }
+         return slice;
+     }
+     UIColor *main = YTKACEMainColor();
+     NSString *key = [NSString stringWithFormat:@"solid|%.0f|%.0f|%@",
+                      width, height, main];
+-    UIImage *cached = YTKACEStripCache[key];
+-    if (cached != nil) return cached;
++    @synchronized (YTKACEProgressCacheLock()) {
++        UIImage *cached = YTKACEStripCache[key];
++        if (cached != nil) return cached;
++    }
+     CGSize size = CGSizeMake(MAX(width, 1.0), MAX(height, 1.0));
+     UIGraphicsImageRenderer *renderer =
+         [[UIGraphicsImageRenderer alloc] initWithSize:size];
+@@ -613,11 +644,13 @@ static CGFloat YTKACEThumbTrackWidth(id node, CGFloat fillWidth,
+                                     cornerRadius:size.height / 2.0] fill];
+         (void)context;
+     }];
+-    if (YTKACEStripCache == nil) YTKACEStripCache = [NSMutableDictionary dictionary];
+-    if (YTKACEStripCache.count > 24) [YTKACEStripCache removeAllObjects];
+     objc_setAssociatedObject(image, YTKACEThumbGeneratedAssociation, @YES,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+-    YTKACEStripCache[key] = image;
++    @synchronized (YTKACEProgressCacheLock()) {
++        if (YTKACEStripCache == nil) YTKACEStripCache = [NSMutableDictionary dictionary];
++        if (YTKACEStripCache.count > 24) [YTKACEStripCache removeAllObjects];
++        YTKACEStripCache[key] = image;
++    }
+     return image;
+ }
+ 
+diff --git a/Tweak/Features/Playback/SleepTimerControls.mm b/Tweak/Features/Playback/SleepTimerControls.mm
+index c5f97ba..4154695 100644
+--- a/Tweak/Features/Playback/SleepTimerControls.mm
++++ b/Tweak/Features/Playback/SleepTimerControls.mm
+@@ -122,7 +122,7 @@ - (double)videoTimeRemaining {
+     id controller = self.playerController;
+     double total = YTKACEPlayerDouble(controller, @"currentVideoTotalMediaTime");
+     double current = YTKACEPlayerDouble(controller, @"currentVideoMediaTime");
+-    return total > 0.0 ? total - current : 0.0;
++    return (isfinite(total) && total > 1.0 && isfinite(current)) ? (total - current) : -1.0;
+ }
+ 
+ - (NSString *)statusText {
+@@ -152,7 +152,8 @@ - (void)refreshStatusBar {
+ - (void)playbackTimeChanged:(NSNotification *)notification {
+     self.playerController = notification.object;
+     if (!self.stopAtEndOfVideo) return;
+-    if ([self videoTimeRemaining] <= 0.75) {
++    double remaining = [self videoTimeRemaining];
++    if (remaining >= 0.0 && remaining <= 0.75) {
+         [self finish];
+         return;
+     }
+diff --git a/Tweak/Features/Playback/SpeedControls.mm b/Tweak/Features/Playback/SpeedControls.mm
+index c463818..3f8f0c1 100644
+--- a/Tweak/Features/Playback/SpeedControls.mm
++++ b/Tweak/Features/Playback/SpeedControls.mm
+@@ -642,7 +642,14 @@ static void YTKACEHoldSwipeChanged(UILongPressGestureRecognizer *recognizer) {
+     YTKACEHoldCurrentRate = rate;
+     [[UISelectionFeedbackGenerator new] selectionChanged];
+     [[YTKACESpeedCoordinator sharedCoordinator] setRate:rate];
+-    id node = YTKACEHoldPillNode;
++    id node = nil;
++    NSString *originalText = nil;
++    NSDictionary *attributes = nil;
++    @synchronized (YTKACESpeedCoordinator.class) {
++        node = YTKACEHoldPillNode;
++        originalText = YTKACEHoldPillOriginalText;
++        attributes = YTKACEHoldPillAttributes;
++    }
+     // The pill resizes right away but its text draws in the background, so
+     // one frame shows the new size with the old text. Draw them together.
+     SEL async = NSSelectorFromString(@"setDisplaysAsynchronously:");
+@@ -654,8 +661,8 @@ static void YTKACEHoldSwipeChanged(UILongPressGestureRecognizer *recognizer) {
+     }
+     if (node != nil && OriginalTextNodeSetAttributedText != NULL) {
+         NSAttributedString *text = [[NSAttributedString alloc]
+-            initWithString:YTKACEWithPillMarks(YTKACEHoldPillOriginalText ?: @"", YTKACESpeedText(rate))
+-                attributes:YTKACEHoldPillAttributes ?: @{}];
++            initWithString:YTKACEWithPillMarks(originalText ?: @"", YTKACESpeedText(rate))
++                attributes:attributes ?: @{}];
+         ((void (*)(id, SEL, id))OriginalTextNodeSetAttributedText)(
+             node, NSSelectorFromString(@"setAttributedText:"), text);
+     }
+@@ -665,8 +672,11 @@ static void YTKACERestoreHoldRate(void) {
+     if (!YTKACEHoldOverrideActive) return;
+     YTKACEHoldOverrideActive = NO;
+     YTKACEHoldCurrentRate = 0.0;
+-    YTKACEHoldPillNode = nil;
+-    YTKACEHoldPillOriginalText = nil;
++    @synchronized (YTKACESpeedCoordinator.class) {
++        YTKACEHoldPillNode = nil;
++        YTKACEHoldPillOriginalText = nil;
++        YTKACEHoldPillAttributes = nil;
++    }
+     const double previous = YTKACEHoldPreviousRate;
+     YTKACEHoldPreviousRate = 0.0;
+     if (previous < 0.25 || previous > 5.0) return;
+@@ -690,8 +700,11 @@ static void YTKACEEndHold(void) {
+     if (locked <= 0.0) locked = 2.0;
+     YTKACEHoldOverrideActive = NO;
+     YTKACEHoldCurrentRate = 0.0;
+-    YTKACEHoldPillNode = nil;
+-    YTKACEHoldPillOriginalText = nil;
++    @synchronized (YTKACESpeedCoordinator.class) {
++        YTKACEHoldPillNode = nil;
++        YTKACEHoldPillOriginalText = nil;
++        YTKACEHoldPillAttributes = nil;
++    }
+     YTKACEHoldPreviousRate = 0.0;
+     if (locked < 0.25 || locked > 5.0) return;
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+@@ -783,11 +796,13 @@ static void YTKACETextNodeSetAttributedText(id receiver, SEL selector,
+         const double stored = YTKACEHoldCurrentRate > 0.0 ? YTKACEHoldCurrentRate :
+             [YTKACEPreferenceObject(YTKACEHoldSpeedRateKey) doubleValue];
+         NSString *wanted = YTKACEWithPillMarks(text, YTKACESpeedText(stored));
+-        YTKACEHoldPillOriginalText = [text copy];
+         NSDictionary *attributes = value.length != 0
+             ? [value attributesAtIndex:0 effectiveRange:NULL] : @{};
+-        YTKACEHoldPillNode = receiver;
+-        YTKACEHoldPillAttributes = attributes;
++        @synchronized (YTKACESpeedCoordinator.class) {
++            YTKACEHoldPillOriginalText = [text copy];
++            YTKACEHoldPillNode = receiver;
++            YTKACEHoldPillAttributes = attributes;
++        }
+         if (stored >= 0.25 && stored <= 5.0 && ![text isEqualToString:wanted]) {
+             replacement = [[NSAttributedString alloc] initWithString:wanted
+                                                           attributes:attributes];
+@@ -861,7 +876,7 @@ static id YTKACEVarispeedInit(id receiver, SEL selector) {
+     NSMutableArray *options = [NSMutableArray array];
+     for (size_t index = 0; index < sizeof(rates) / sizeof(rates[0]); index++) {
+         NSString *title = titles[@(llroundf(rates[index] * 100.0f))] ?: YTKACESpeedText(rates[index]);
+-        id option = ((id (*)(id, SEL, id, float))objc_msgSend)(
++        id option = YTKACE_INIT_FN(id, id, float)(
+             [optionClass alloc], initializer, title, rates[index]);
+         if (option != nil) [options addObject:option];
+     }
+diff --git a/Tweak/Features/Queue/QueueHooks.mm b/Tweak/Features/Queue/QueueHooks.mm
+index 0ea3dcb..b7499b0 100644
+--- a/Tweak/Features/Queue/QueueHooks.mm
++++ b/Tweak/Features/Queue/QueueHooks.mm
+@@ -148,26 +148,45 @@ static void YTKACEQueueSetCursor(NSString *videoID) {
+     return [folder stringByAppendingPathComponent:@"queue.plist"];
+ }
+ 
++static NSObject *YTKACEQueueLock(void) {
++    static NSObject *lock;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ lock = [NSObject new]; });
++    return lock;
++}
++
+ static void YTKACEQueueSave(void) {
+     NSString *path = YTKACEQueueStorePath();
+     if (path.length == 0) return;
+-    if (YTKACEQueueItems.count == 0) {
++    NSArray<NSDictionary *> *snapshot = nil;
++    @synchronized (YTKACEQueueLock()) {
++        snapshot = [YTKACEQueueItems copy];
++    }
++    if (snapshot.count == 0) {
+         [NSFileManager.defaultManager removeItemAtPath:path error:NULL];
+         YTKACEQueueSetCursor(nil);
+         YTKACEQueueSetFinished(NO);
+         return;
+     }
+-    [YTKACEQueueItems writeToFile:path atomically:YES];
++    [snapshot writeToFile:path atomically:YES];
+ }
+ 
+ static NSMutableArray<NSDictionary *> *YTKACEQueue(void) {
+-    if (YTKACEQueueItems != nil) return YTKACEQueueItems;
+-    NSString *path = YTKACEQueueStorePath();
+-    NSArray *stored = path.length != 0
+-        ? [NSArray arrayWithContentsOfFile:path]
+-        : nil;
+-    YTKACEQueueItems = stored != nil ? [stored mutableCopy] : [NSMutableArray array];
+-    return YTKACEQueueItems;
++    @synchronized (YTKACEQueueLock()) {
++        if (YTKACEQueueItems != nil) return YTKACEQueueItems;
++        NSString *path = YTKACEQueueStorePath();
++        NSArray *stored = path.length != 0
++            ? [NSArray arrayWithContentsOfFile:path]
++            : nil;
++        YTKACEQueueItems = stored != nil ? [stored mutableCopy] : [NSMutableArray array];
++        return YTKACEQueueItems;
++    }
++}
++
++static NSArray<NSDictionary *> *YTKACEQueueSnapshot(void) {
++    @synchronized (YTKACEQueueLock()) {
++        return [YTKACEQueue() copy];
++    }
+ }
+ 
+ BOOL YTKACEQueueHasItems(void) {
+@@ -607,10 +626,26 @@ static void YTKACEQueueAdvance(NSString *finishing) {
+     }
+     if (YTKACEFeatureEnabled(YTKACEQueueRemoveWatchedKey)) {
+         // The finished video leaves the queue; whatever followed it moves up.
+-        YTKACEQueueRemoveAt(current);
++        @synchronized (YTKACEQueueLock()) {
++            YTKACEQueueRemoveAt(current);
++        }
+         YTKACEQueueSave();
+-        YTKACEQueueRefreshPanel();
+-        NSArray *left = [YTKACEQueue() copy];
++        id controller = YTKACEQueueControllerInstance;
++        if (finishing.length != 0 && [controller respondsToSelector:@selector(removeVideoID:)]) {
++            YTKACEQueueSyncSuppressed = YES;
++            @try {
++                ((void (*)(id, SEL, id))objc_msgSend)(controller,
++                    @selector(removeVideoID:), finishing);
++            } @catch (__unused NSException *exception) {
++            }
++            YTKACEQueueSyncSuppressed = NO;
++        }
++        NSArray *left = YTKACEQueueSnapshot();
++        if (left.count == 0) {
++            YTKACEQueueRebuildWatchPage();
++        } else {
++            YTKACEQueueRefreshPanel();
++        }
+         YTKACEDebugLog(@"queue", @"removed watched %@, %lu left", finishing, (unsigned long)left.count);
+         NSString *videoID = current < left.count ? left[current][@"videoId"]
+             : (loop == 1 ? left.firstObject[@"videoId"] : nil);
+@@ -772,7 +807,7 @@ static id YTKACEQueuePanelItem(NSString *videoID, NSString *title,
+ 
+ static NSUInteger YTKACEQueueIndexOfVideo(NSString *videoID) {
+     if (videoID.length == 0) return NSNotFound;
+-    NSArray *queue = YTKACEQueue();
++    NSArray *queue = YTKACEQueueSnapshot();
+     for (NSUInteger index = 0; index < queue.count; index++) {
+         if ([queue[index][@"videoId"] isEqualToString:videoID]) return index;
+     }
+@@ -1064,7 +1099,7 @@ static void YTKACEQueuePruneController(void) {
+ 
+ static id YTKACEQueuePanelRenderer(void) {
+     NSUInteger currentIndex = YTKACEQueueCurrentIndex();
+-    NSArray<NSDictionary *> *queue = [YTKACEQueue() copy];
++    NSArray<NSDictionary *> *queue = YTKACEQueueSnapshot();
+     if (queue.count == 0) return nil;
+     id panel = YTKACEQueueMessage(@"YTIPlaylistPanelRenderer");
+     if (panel == nil) return nil;
+@@ -1187,7 +1222,7 @@ static id YTKACEQueuePanelParse(id receiver, SEL selector, id response) {
+             receiver, selector, response);
+     }
+     if (!YTKACEFeatureEnabled(YTKACEQueueKey)) return original;
+-    if (YTKACEQueue().count == 0) return original;
++    if (YTKACEQueueSnapshot().count == 0) return original;
+     if (original != nil) {
+         return original;
+     }
+@@ -1201,7 +1236,7 @@ static id YTKACEQueueResponsePanel(id receiver, SEL selector) {
+         original = ((id (*)(id, SEL))OriginalResponsePanel)(receiver, selector);
+     }
+     if (!YTKACEFeatureEnabled(YTKACEQueueKey)) return original;
+-    if (YTKACEQueue().count == 0) return original;
++    if (YTKACEQueueSnapshot().count == 0) return original;
+     if (original != nil) return original;
+     id panel = YTKACEQueuePanelRenderer();
+     return panel ?: original;
+@@ -1216,7 +1251,9 @@ static id YTKACEQueueResponsePanel(id receiver, SEL selector) {
+ 
+ static NSString *YTKACEQueuePanelField(id wrapper) {
+     static NSString *cached;
+-    if (cached != nil) return cached;
++    @synchronized (YTKACEQueueLock()) {
++        if (cached != nil) return cached;
++    }
+     NSString *found = nil;
+     SEL descriptorSel = NSSelectorFromString(@"descriptor");
+     id descriptor = [[wrapper class] respondsToSelector:descriptorSel]
+@@ -1232,8 +1269,11 @@ static id YTKACEQueueResponsePanel(id receiver, SEL selector) {
+             ? ((Class (*)(id, SEL))objc_msgSend)(field, msgClassSel) : Nil;
+         if (found == nil && panelClass != Nil && type == panelClass) found = name;
+     }
+-    cached = found ?: @"playlist";
+-    return cached;
++    NSString *resolved = found ?: @"playlist";
++    @synchronized (YTKACEQueueLock()) {
++        cached = resolved;
++        return cached;
++    }
+ }
+ 
+ // The video a watch-next response belongs to, but only once the player is
+@@ -1431,6 +1471,11 @@ static void YTKACEQueueAutonavPlayNext(id receiver, SEL selector) {
+     if (active && YTKACEQueueOverlayLoop()) {
+         if (YTKACEQueueReplayCurrent()) return;
+     }
++    if (active && current.length != 0 && YTKACEFeatureEnabled(YTKACEQueueRemoveWatchedKey) &&
++        YTKACEQueueIndexOfVideo(current) != NSNotFound) {
++        YTKACEQueueAdvance(current);
++        return;
++    }
+     if (YTKACEQueueStep(1, NO)) {
+         return;
+     }
+@@ -1842,77 +1887,55 @@ static void YTKACEQueueConfirmClear(void) {
+     });
+ }
+ 
+-// Closing the miniplayer ends the queue, as it ends YouTube's own.
+-// Originals of hooks installed on every class implementing a selector,
+-// keyed "selector|class"; a receiver finds its own through its class chain.
+-static NSMutableDictionary<NSString *, NSValue *> *YTKACEQueueFoundOriginals;
+-
+-static IMP YTKACEQueueFoundOriginal(id receiver, SEL selector) {
+-    for (Class cls = object_getClass(receiver); cls != Nil;
+-         cls = class_getSuperclass(cls)) {
+-        NSValue *value = YTKACEQueueFoundOriginals[[NSString
+-            stringWithFormat:@"%s|%@", sel_getName(selector),
+-            NSStringFromClass(cls)]];
+-        if (value != nil) return (IMP)value.pointerValue;
++// Drops the queue without touching the watch page, for when it is closing.
++static void YTKACEQueueDropAll(void) {
++    if (!YTKACEFeatureEnabled(YTKACEQueueKey)) return;
++    @synchronized (YTKACEQueueLock()) {
++        if (YTKACEQueue().count == 0) return;
++        [YTKACEQueue() removeAllObjects];
+     }
+-    return NULL;
++    YTKACEQueueSetCursor(nil);
++    YTKACEQueueSave();
+ }
+ 
+-// Hooks each selector on every app class whose own method list has it; the
+-// miniplayer comes in more than one flavour. Only the method lists are read:
+-// asking the runtime to look a method up would run +initialize on classes
+-// that are not ready for it this early.
+-static void YTKACEQueueInstallFoundHooks(NSDictionary<NSString *, NSValue *> *hooks) {
+-    if (YTKACEQueueFoundOriginals == nil) {
+-        YTKACEQueueFoundOriginals = [NSMutableDictionary dictionary];
+-    }
+-    NSMutableSet<NSString *> *missing = [NSMutableSet setWithArray:hooks.allKeys];
++// Hooks didDismissMiniBar on every app class whose own method list has it, using
++// a per-class block IMP that captures that specific class's original IMP directly
++// (preventing infinite recursion if a hooked subclass calls [super didDismissMiniBar]).
++static void YTKACEQueueInstallDidDismissMiniBarHooks(void) {
++    NSString *selectorName = @"didDismissMiniBar";
++    SEL targetSel = NSSelectorFromString(selectorName);
++    BOOL foundAny = NO;
+     for (NSString *name in YTKACEAppClassNames()) {
+         Class cls = NSClassFromString(name);
+         if (cls == Nil) continue;
+         unsigned int count = 0;
+         Method *methods = class_copyMethodList(cls, &count);
+         for (unsigned int index = 0; index < count; index++) {
+-            NSString *selectorName = NSStringFromSelector(
+-                method_getName(methods[index]));
+-            NSValue *replacement = hooks[selectorName];
+-            if (replacement == nil) continue;
+-            IMP original = NULL;
+-            if (!YTKACEInstallInstanceHook(name, selectorName,
+-                                           (IMP)replacement.pointerValue,
+-                                           &original)) {
+-                continue;
++            if (method_getName(methods[index]) != targetSel) continue;
++            __block IMP original = NULL;
++            IMP replacement = imp_implementationWithBlock(^(id receiver) {
++                YTKACEDebugLog(@"queue", @"miniplayer dismissed queue=%lu",
++                               (unsigned long)YTKACEQueueSnapshot().count);
++                YTKACEQueueDropAll();
++                if (original != NULL) {
++                    ((void (*)(id, SEL))original)(receiver, targetSel);
++                }
++            });
++            if (YTKACEInstallInstanceHook(name, selectorName, replacement, &original)) {
++                foundAny = YES;
++                YTKACEDebugLog(@"queue", @"hook %@ on %@", selectorName, name);
++            } else {
++                imp_removeBlock(replacement);
+             }
+-            YTKACEQueueFoundOriginals[[NSString stringWithFormat:@"%@|%@",
+-                selectorName, name]] =
+-                [NSValue valueWithPointer:(void *)original];
+-            [missing removeObject:selectorName];
+-            YTKACEDebugLog(@"queue", @"hook %@ on %@", selectorName, name);
++            break;
+         }
+         free(methods);
+     }
+-    for (NSString *selectorName in missing) {
++    if (!foundAny) {
+         YTKACEDebugLog(@"queue", @"hook %@: no class", selectorName);
+     }
+ }
+ 
+-// Drops the queue without touching the watch page, for when it is closing.
+-static void YTKACEQueueDropAll(void) {
+-    if (!YTKACEFeatureEnabled(YTKACEQueueKey) || YTKACEQueue().count == 0) return;
+-    [YTKACEQueue() removeAllObjects];
+-    YTKACEQueueSetCursor(nil);
+-    YTKACEQueueSave();
+-}
+-
+-static void YTKACEQueueDidDismissMiniBar(id receiver, SEL selector) {
+-    YTKACEDebugLog(@"queue", @"miniplayer dismissed queue=%lu",
+-                      (unsigned long)YTKACEQueue().count);
+-    YTKACEQueueDropAll();
+-    IMP original = YTKACEQueueFoundOriginal(receiver, selector);
+-    if (original == NULL) return;
+-    ((void (*)(id, SEL))original)(receiver, selector);
+-}
+-
+ static void YTKACEQueueDidTapAction(id receiver, SEL selector, id button) {
+     if (!YTKACEQueueIsActive()) {
+         if (OriginalDidTapAction == NULL) return;
+@@ -2691,10 +2714,7 @@ void YTKACEInstallQueueHooks(void) {
+         @"handleCommand:entry:fromView:sender:completionBlock:",
+         (IMP)YTKACEQueueScopedRouterHandleCompletion,
+         &OriginalScopedRouterHandleCompletion);
+-    YTKACEQueueInstallFoundHooks(@{
+-        @"didDismissMiniBar":
+-            [NSValue valueWithPointer:(void *)YTKACEQueueDidDismissMiniBar],
+-    });
++    YTKACEQueueInstallDidDismissMiniBarHooks();
+     [NSNotificationCenter.defaultCenter
+         addObserverForName:@"YTKACEPlaybackTimeDidChange"
+                     object:nil
+diff --git a/Tweak/Features/Shorts/ShortsHooks.mm b/Tweak/Features/Shorts/ShortsHooks.mm
+index 97a7f49..f4f5932 100644
+--- a/Tweak/Features/Shorts/ShortsHooks.mm
++++ b/Tweak/Features/Shorts/ShortsHooks.mm
+@@ -910,7 +910,7 @@ static void YTKACEPlaceShortsSpeedButton(UIView *bar, NSArray<UIView *> *icons,
+         ? (CGRectGetMidX(visible[1].frame) - CGRectGetMidX(first.frame)) : CGRectGetWidth(first.bounds) + 8.0;
+     if (spacing < CGRectGetWidth(first.bounds)) spacing = CGRectGetWidth(first.bounds) + 8.0;
+     CGRect frame = first.frame;
+-    frame = CGRectOffset(frame, first.transform.tx - spacing, 0.0);
++    frame = CGRectOffset(frame, -spacing, 0.0);
+     button.hidden = frame.origin.x < 0.0;
+     button.frame = frame;
+     [bar bringSubviewToFront:button];
+diff --git a/Tweak/Features/SponsorBlock/SponsorHooks.mm b/Tweak/Features/SponsorBlock/SponsorHooks.mm
+index 2ad04ae..5900e68 100644
+--- a/Tweak/Features/SponsorBlock/SponsorHooks.mm
++++ b/Tweak/Features/SponsorBlock/SponsorHooks.mm
+@@ -488,9 +488,11 @@ static void YTKACEShowFullVideoLabel(id controller, NSArray *segments) {
+ 
+ static void YTKACEEvaluateSponsorTime(id controller, double time) {
+     if (!YTKACESponsorBlockEnabled()) {
++        YTKACEApplySponsorMute(controller, 0.0, nil);
+         return;
+     }
+     if ([objc_getAssociatedObject(controller, YTKACESponsorWhitelistedAssociation) boolValue]) {
++        YTKACEApplySponsorMute(controller, 0.0, nil);
+         return;
+     }
+     YTKACEApplySponsorMute(controller,
+@@ -603,6 +605,7 @@ static void YTKACEDidActivateVideo(id receiver,
+     YTKACELastPlayerController = receiver;
+ 
+     if (!YTKACESponsorBlockEnabled()) {
++        YTKACEApplySponsorMute(receiver, 0.0, nil);
+         objc_setAssociatedObject(receiver,
+                                  YTKACESponsorSegmentsAssociation,
+                                  nil,
+diff --git a/Tweak/Features/Streaming/CastDiscovery.mm b/Tweak/Features/Streaming/CastDiscovery.mm
+index 3dde29b..862838b 100644
+--- a/Tweak/Features/Streaming/CastDiscovery.mm
++++ b/Tweak/Features/Streaming/CastDiscovery.mm
+@@ -116,7 +116,9 @@ static dispatch_queue_t YTKACECastQueue(void) {
+     in_addr_t local = 0, mask = 0;
+     if (!YTKACELocalNetwork(&local, &mask)) return nil;
+     struct in_addr network = {local & mask};
+-    return [NSString stringWithFormat:@"%s/%08x", inet_ntoa(network), ntohl(mask)];
++    char buf[INET_ADDRSTRLEN] = {0};
++    if (inet_ntop(AF_INET, &network, buf, sizeof(buf)) == NULL) return nil;
++    return [NSString stringWithFormat:@"%s/%08x", buf, ntohl(mask)];
+ }
+ 
+ static void YTKACESaveKnownTVs(void) {
+@@ -214,27 +216,42 @@ static void YTKACELoadKnownTVs(void) {
+ static NSString *YTKACEDialUDN(NSURL *location) {
+     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:location];
+     request.timeoutInterval = 2.0;
++    NSObject *lock = [NSObject new];
+     __block NSString *udn = nil;
++    __block BOOL timedOut = NO;
+     dispatch_semaphore_t wait = dispatch_semaphore_create(0);
+-    [[NSURLSession.sharedSession dataTaskWithRequest:request
++    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request
+         completionHandler:^(NSData *data, NSURLResponse *response, __unused NSError *error) {
+         NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)response : nil;
+         NSString *body = data.length != 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+         BOOL dial = [http valueForHTTPHeaderField:@"Application-URL"].length != 0 ||
+             [body containsString:@"dial-multiscreen-org"];
++        NSString *resolved = nil;
+         if (http.statusCode == 200 && dial) {
+             NSRange open = [body rangeOfString:@"<UDN>"];
+             NSRange close = [body rangeOfString:@"</UDN>"];
+             if (open.location != NSNotFound && close.location != NSNotFound && close.location > NSMaxRange(open)) {
+-                udn = [body substringWithRange:NSMakeRange(NSMaxRange(open), close.location - NSMaxRange(open))];
++                resolved = [body substringWithRange:NSMakeRange(NSMaxRange(open), close.location - NSMaxRange(open))];
+             } else {
+-                udn = [NSString stringWithFormat:@"uuid:%@", NSUUID.UUID.UUIDString];
++                resolved = [NSString stringWithFormat:@"uuid:%@", NSUUID.UUID.UUIDString];
+             }
+         }
++        @synchronized (lock) {
++            if (!timedOut) udn = resolved;
++        }
+         dispatch_semaphore_signal(wait);
+-    }] resume];
+-    dispatch_semaphore_wait(wait, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+-    return udn;
++    }];
++    [task resume];
++    if (dispatch_semaphore_wait(wait, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
++        @synchronized (lock) {
++            timedOut = YES;
++            udn = nil;
++        }
++        [task cancel];
++    }
++    @synchronized (lock) {
++        return udn;
++    }
+ }
+ 
+ // Hands every known TV to YouTube's discovery socket as an SSDP reply.
+@@ -271,13 +288,15 @@ static void YTKACEProbeNetwork(uint16_t port) {
+         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+             in_addr_t local = 0, mask = 0;
+             NSMutableDictionary *found = [NSMutableDictionary dictionary];
++            NSObject *lock = [NSObject new];
+             NSDate *start = NSDate.date;
+             if (YTKACELocalNetwork(&local, &mask)) {
+                 dispatch_group_t group = dispatch_group_create();
+-                NSObject *lock = [NSObject new];
+                 for (NSArray *open in YTKACEOpenPorts(local, mask)) {
+                     struct in_addr address = {htonl([open[0] unsignedIntValue])};
+-                    NSString *host = [NSString stringWithUTF8String:inet_ntoa(address)];
++                    char hostBuf[INET_ADDRSTRLEN] = {0};
++                    if (inet_ntop(AF_INET, &address, hostBuf, sizeof(hostBuf)) == NULL) continue;
++                    NSString *host = [NSString stringWithUTF8String:hostBuf];
+                     for (NSArray *endpoint in YTKACEDialEndpoints()) {
+                         if (![endpoint[0] isEqual:open[1]]) continue;
+                         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+@@ -293,13 +312,15 @@ static void YTKACEProbeNetwork(uint16_t port) {
+                 }
+                 dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
+             }
+-            YTKACEDebugLog(@"cast", @"probe found %lu TVs in %.1fs: %@", (unsigned long)found.count,
+-                           -start.timeIntervalSinceNow, [found.allKeys componentsJoinedByString:@" "]);
++            NSDictionary *snapshot = nil;
++            @synchronized (lock) { snapshot = [found copy]; }
++            YTKACEDebugLog(@"cast", @"probe found %lu TVs in %.1fs: %@", (unsigned long)snapshot.count,
++                           -start.timeIntervalSinceNow, [snapshot.allKeys componentsJoinedByString:@" "]);
+             dispatch_async(YTKACECastQueue(), ^{
+                 // A TV can miss one probe (asleep, slow Wi-Fi); keep it until it has been
+                 // missing for 10 minutes.
+                 NSDate *now = NSDate.date;
+-                [found enumerateKeysAndObjectsUsingBlock:^(NSString *location, NSString *udn, __unused BOOL *stop) {
++                [snapshot enumerateKeysAndObjectsUsingBlock:^(NSString *location, NSString *udn, __unused BOOL *stop) {
+                     YTKACEDialDevices[location] = udn;
+                     YTKACEDialSeen[location] = now;
+                 }];
+diff --git a/Tweak/Features/Streaming/HLSPlayback.mm b/Tweak/Features/Streaming/HLSPlayback.mm
+index 73a50d5..882ce7d 100644
+--- a/Tweak/Features/Streaming/HLSPlayback.mm
++++ b/Tweak/Features/Streaming/HLSPlayback.mm
+@@ -102,28 +102,49 @@ static long long YTKACEHLSInteger(id object, NSString *name) {
+     NSString *value = [cached isKindOfClass:NSDictionary.class] ? cached[@"id"] : nil;
+     if ([value isKindOfClass:NSString.class] && value.length != 0) return value;
+     static NSString *fetched;
+-    if (fetched.length != 0) return fetched;
++    static NSObject *cacheLock;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{ cacheLock = [NSObject new]; });
++    @synchronized (cacheLock) {
++        if (fetched.length != 0) return fetched;
++    }
++    NSObject *reqLock = [NSObject new];
+     __block NSString *visitor = nil;
++    __block BOOL timedOut = NO;
+     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+-    [[NSURLSession.sharedSession dataTaskWithRequest:YTKACEVisionRequest(
++    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:YTKACEVisionRequest(
+         @"guide?prettyPrint=false&fields=responseContext.visitorData",
+         @{@"context": YTKACEVisionContext(nil)}, nil)
+         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+         id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+         id found = [json isKindOfClass:NSDictionary.class] ? json[@"responseContext"][@"visitorData"] : nil;
+-        if ([found isKindOfClass:NSString.class]) visitor = found;
+-        if (visitor == nil) {
++        NSString *resolved = [found isKindOfClass:NSString.class] ? found : nil;
++        if (resolved == nil) {
+             YTKACEDownloadLog(@"hls", @"visitor failed http=%ld bytes=%lu error=%@",
+                               [response isKindOfClass:NSHTTPURLResponse.class] ? (long)((NSHTTPURLResponse *)response).statusCode : 0L,
+                               (unsigned long)data.length,
+                               error != nil ? [NSString stringWithFormat:@"%@ %ld %@", error.domain, (long)error.code,
+                                               error.localizedDescription] : @"none");
+         }
++        @synchronized (reqLock) {
++            if (!timedOut) visitor = resolved;
++        }
+         dispatch_semaphore_signal(done);
+-    }] resume];
+-    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)));
+-    fetched = visitor;
+-    return visitor;
++    }];
++    [task resume];
++    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC))) != 0) {
++        @synchronized (reqLock) {
++            timedOut = YES;
++            visitor = nil;
++        }
++        [task cancel];
++    }
++    NSString *result = nil;
++    @synchronized (reqLock) { result = visitor; }
++    if (result.length != 0) {
++        @synchronized (cacheLock) { fetched = result; }
++    }
++    return result;
+ }
+ 
+ static NSString *YTKACEHLSCachedURL(NSString *videoID) {
+diff --git a/Tweak/Features/Streaming/StreamingHooks.mm b/Tweak/Features/Streaming/StreamingHooks.mm
+index 399c39e..1269008 100644
+--- a/Tweak/Features/Streaming/StreamingHooks.mm
++++ b/Tweak/Features/Streaming/StreamingHooks.mm
+@@ -162,12 +162,11 @@ static void YTKACEApplyPreferredQuality(id controller) {
+         ![activeVideo respondsToSelector:setter]) {
+         return;
+     }
+-    id allocated = [constraintClass alloc];
+-    if (![allocated respondsToSelector:initializer]) {
++    if (![constraintClass instancesRespondToSelector:initializer]) {
+         return;
+     }
+-    id constraint = ((id (*)(id, SEL, NSInteger, NSInteger, id))objc_msgSend)(
+-        allocated, initializer, 3, 2, label);
++    id constraint = YTKACE_INIT_FN(id, NSInteger, NSInteger, id)(
++        [constraintClass alloc], initializer, 3, 2, label);
+     if (constraint != nil) {
+         ((void (*)(id, SEL, id))objc_msgSend)(activeVideo, setter, constraint);
+     }
+@@ -324,7 +323,7 @@ static void YTKACESetUserSelectableFormats(id receiver,
+             }
+             if (scope != nil && controllerClass != Nil &&
+                 [controllerClass instancesRespondToSelector:initializer]) {
+-                redesigned = ((id (*)(id, SEL, id, id))objc_msgSend)(
++                redesigned = YTKACE_INIT_FN(id, id, id)(
+                     [controllerClass alloc], initializer, scope, responder);
+                 objc_setAssociatedObject(receiver,
+                     YTKACERedesignedQualityControllerKey,
+diff --git a/Tweak/Features/Streaming/TVClient.mm b/Tweak/Features/Streaming/TVClient.mm
+index 88c56c0..da5d9fd 100644
+--- a/Tweak/Features/Streaming/TVClient.mm
++++ b/Tweak/Features/Streaming/TVClient.mm
+@@ -1,4 +1,5 @@
+ #import "../../YTKACE.h"
++#import "../../Runtime/Hooking.h"
+ #import "../../Runtime/Preferences.h"
+ #import "../../Runtime/Localization.h"
+ #import "../Downloads/DownloadLog.h"
+@@ -84,18 +85,38 @@ static void YTKACETVAppendField(NSMutableData *data, uint64_t key, NSData *value
+ }
+ 
+ static NSData *YTKACETVFetch(NSURLRequest *request, NSInteger *status) {
++    NSObject *lock = [NSObject new];
+     __block NSData *result = nil;
+     __block NSInteger code = 0;
++    __block BOOL timedOut = NO;
+     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+-    [[NSURLSession.sharedSession dataTaskWithRequest:request
++    NSURLSessionDataTask *dataTask = [NSURLSession.sharedSession dataTaskWithRequest:request
+         completionHandler:^(NSData *data, NSURLResponse *response, __unused NSError *error) {
+-        result = data;
+-        code = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
++        @synchronized (lock) {
++            if (!timedOut) {
++                result = data;
++                code = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
++            }
++        }
+         dispatch_semaphore_signal(done);
+-    }] resume];
+-    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)));
+-    if (status != NULL) *status = code;
+-    return result;
++    }];
++    [dataTask resume];
++    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC))) != 0) {
++        @synchronized (lock) {
++            timedOut = YES;
++            result = nil;
++            code = 0;
++        }
++        [dataTask cancel];
++    }
++    NSData *outData = nil;
++    NSInteger outCode = 0;
++    @synchronized (lock) {
++        outData = result;
++        outCode = code;
++    }
++    if (status != NULL) *status = outCode;
++    return outData;
+ }
+ 
+ static NSMutableURLRequest *YTKACETVRequest(NSString *path, NSDictionary *body, NSString *visitor) {
+@@ -263,7 +284,7 @@ void YTKACETVFetchPlayerResponse(NSString *videoID, void (^completion)(id _Nulla
+             NSData *proto = YTKACETVFetch(request, &status);
+             Class responseClass = NSClassFromString(@"YTIPlayerResponse");
+             id parsed = responseClass && proto.length
+-                ? ((id (*)(id, SEL, id, NSError **))objc_msgSend)([responseClass alloc],
++                ? YTKACE_INIT_FN(id, id, NSError **)([responseClass alloc],
+                     NSSelectorFromString(@"initWithData:error:"), proto, NULL) : nil;
+             id streaming = [parsed valueForKey:@"streamingData"];
+             NSString *serverURL = [streaming valueForKey:@"serverAbrStreamingURL"];
+diff --git a/Tweak/Features/Streaming/TVPlayback.mm b/Tweak/Features/Streaming/TVPlayback.mm
+index 393258b..4b5a4dd 100644
+--- a/Tweak/Features/Streaming/TVPlayback.mm
++++ b/Tweak/Features/Streaming/TVPlayback.mm
+@@ -49,12 +49,12 @@ static BOOL YTKACETVSet(id object, NSString *name, id value) {
+ static const double YTKACETVRescueWaitLimit = 5.0;
+ 
+ @interface YTKACETVEntry : NSObject
+-@property(nonatomic, strong) dispatch_group_t group;
+-@property(nonatomic, strong) id response;
+-@property(nonatomic, copy) NSString *visitor;
+-@property(nonatomic, copy) NSString *failure;
+-@property(nonatomic) CFAbsoluteTime started;
+-@property(nonatomic) double fetchMs;
++@property(atomic, strong) dispatch_group_t group;
++@property(atomic, strong) id response;
++@property(atomic, copy) NSString *visitor;
++@property(atomic, copy) NSString *failure;
++@property(atomic) CFAbsoluteTime started;
++@property(atomic) double fetchMs;
+ @end
+ @implementation YTKACETVEntry
+ @end
+@@ -75,10 +75,12 @@ void YTKACETVPrefetch(NSString *videoID) {
+     }
+     dispatch_group_enter(entry.group);
+     YTKACETVFetchPlayerResponse(videoID, ^(id response, NSString *visitor, NSError *error) {
+-        entry.response = response;
+-        entry.visitor = visitor;
+-        entry.failure = response == nil ? (error.localizedDescription ?: @"no response") : nil;
+-        entry.fetchMs = (CFAbsoluteTimeGetCurrent() - entry.started) * 1000.0;
++        @synchronized (entry) {
++            entry.response = response;
++            entry.visitor = visitor;
++            entry.failure = response == nil ? (error.localizedDescription ?: @"no response") : nil;
++            entry.fetchMs = (CFAbsoluteTimeGetCurrent() - entry.started) * 1000.0;
++        }
+         dispatch_group_leave(entry.group);
+     });
+ }
+@@ -107,12 +109,22 @@ static void YTKACETVSwap(id data) {
+         : dispatch_group_wait(entry.group, dispatch_time(DISPATCH_TIME_NOW,
+             (int64_t)((refused ? YTKACETVRescueWaitLimit : YTKACETVWaitLimit) * NSEC_PER_SEC)));
+     const double ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+-    id tv = entry.response;
+-    NSString *visitor = entry.visitor;
+-    if (timedOut != 0 || tv == nil) {
++    if (timedOut != 0) {
++        YTKACEDownloadLog(@"tvplay", @"video=%@ not ready after %.0fms, normal stream error=still fetching", videoID, ms);
++        return;
++    }
++    id tv = nil;
++    NSString *visitor = nil;
++    NSString *failureReason = nil;
++    @synchronized (entry) {
++        tv = entry.response;
++        visitor = entry.visitor;
++        failureReason = entry.failure;
++    }
++    if (tv == nil) {
+         // Not ready in time: play the normal stream rather than freeze the app.
+         YTKACEDownloadLog(@"tvplay", @"video=%@ not ready after %.0fms, normal stream error=%@", videoID, ms,
+-                          timedOut ? @"still fetching" : entry.failure ?: @"none");
++                          failureReason ?: @"none");
+         return;
+     }
+     @synchronized (YTKACETVEntries) { [YTKACETVEntries removeObjectForKey:videoID]; }
+diff --git a/Tweak/Runtime/Hooking.h b/Tweak/Runtime/Hooking.h
+index 7899fc1..b00b829 100644
+--- a/Tweak/Runtime/Hooking.h
++++ b/Tweak/Runtime/Hooking.h
+@@ -32,4 +32,15 @@ FOUNDATION_EXPORT NSArray<NSString *> *YTKACEAppClassNames(void);
+ // loads it as a library, so the process's main executable is LiveContainer.
+ FOUNDATION_EXPORT const struct mach_header * _Nullable YTKACEYouTubeBinary(void);
+ 
++// Zeroing weak associated object helpers (avoids OBJC_ASSOCIATION_ASSIGN UAF
++// and OBJC_ASSOCIATION_RETAIN_NONATOMIC retain cycles).
++FOUNDATION_EXPORT void YTKACESetWeakAssociation(id object, const void *key, id _Nullable value);
++FOUNDATION_EXPORT id _Nullable YTKACEGetWeakAssociation(id object, const void *key);
++
++// ARC-safe casts for dynamic `[cls alloc]` + `objc_msgSend(..., init...)` calls:
++// consumes `self` (+1 -> 0) and receives the retained (+1) init return value.
++#define YTKACE_INIT_FN(ret, ...) \
++    ({ typedef ret (*_ytkace_init_fn)(__attribute__((ns_consumed)) id, SEL, ##__VA_ARGS__) __attribute__((ns_returns_retained)); \
++       (_ytkace_init_fn)objc_msgSend; })
++
+ NS_ASSUME_NONNULL_END
+diff --git a/Tweak/Runtime/Hooking.mm b/Tweak/Runtime/Hooking.mm
+index d05b8a0..27f3cf2 100644
+--- a/Tweak/Runtime/Hooking.mm
++++ b/Tweak/Runtime/Hooking.mm
+@@ -49,10 +49,11 @@ static BOOL YTKACEInstallHook(NSString *className,
+         return NO;
+     }
+ 
+-    NSString *key = [NSString stringWithFormat:@"%@|%@|%@",
++    NSString *key = [NSString stringWithFormat:@"%@|%@|%@|%p",
+                      className,
+                      classMethod ? @"+" : @"-",
+-                     selectorName];
++                     selectorName,
++                     (void *)replacement];
+ 
+     @synchronized (YTKACEHookLock()) {
+         if ([YTKACEHookKeys() containsObject:key]) {
+@@ -60,20 +61,28 @@ static BOOL YTKACEInstallHook(NSString *className,
+         }
+ 
+         IMP original = method_getImplementation(method);
++        if (original == replacement) {
++            [YTKACEHookKeys() addObject:key];
++            return YES;
++        }
+         const char *types = method_getTypeEncoding(method);
+ 
++        if (originalStorage != NULL && *originalStorage == NULL) {
++            *originalStorage = original;
++        }
++
+         BOOL added = class_addMethod(targetClass, selector, replacement, types);
+         if (!added) {
+             Method directMethod = class_getInstanceMethod(targetClass, selector);
+             if (directMethod == NULL) {
++                if (originalStorage != NULL && *originalStorage == original) {
++                    *originalStorage = NULL;
++                }
+                 return NO;
+             }
+             method_setImplementation(directMethod, replacement);
+         }
+ 
+-        if (originalStorage != NULL) {
+-            *originalStorage = original;
+-        }
+         [YTKACEHookKeys() addObject:key];
+         return YES;
+     }
+@@ -120,7 +129,7 @@ BOOL YTKACEAddInstanceMethod(NSString *className,
+         if (added) {
+             [YTKACEHookKeys() addObject:key];
+             [YTKACEHookKeys() addObject:
+-                [NSString stringWithFormat:@"%@|-|%@", className, selectorName]];
++                [NSString stringWithFormat:@"%@|-|%@|%p", className, selectorName, (void *)implementation]];
+         }
+         return added;
+     }
+@@ -220,3 +229,28 @@ static void YTKACECollectSection(const struct mach_header *header,
+     });
+     return names;
+ }
++
++@interface YTKACEWeakAssociationBox : NSObject
++@property(nonatomic, weak) id value;
++@end
++
++@implementation YTKACEWeakAssociationBox
++@end
++
++void YTKACESetWeakAssociation(id object, const void *key, id value) {
++    if (object == nil || key == NULL) return;
++    if (value == nil) {
++        objc_setAssociatedObject(object, key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        return;
++    }
++    YTKACEWeakAssociationBox *box = [YTKACEWeakAssociationBox new];
++    box.value = value;
++    objc_setAssociatedObject(object, key, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++id YTKACEGetWeakAssociation(id object, const void *key) {
++    if (object == nil || key == NULL) return nil;
++    id raw = objc_getAssociatedObject(object, key);
++    return [raw isKindOfClass:YTKACEWeakAssociationBox.class]
++        ? ((YTKACEWeakAssociationBox *)raw).value : nil;
++}
+diff --git a/Tweak/Runtime/Localization.mm b/Tweak/Runtime/Localization.mm
+index 7ba4180..2788342 100644
+--- a/Tweak/Runtime/Localization.mm
++++ b/Tweak/Runtime/Localization.mm
+@@ -79,19 +79,32 @@
+ static NSDictionary<NSString *, NSString *> *YTKACEActiveStrings;
+ static NSString *YTKACEActiveLanguage;
+ 
++static NSObject *YTKACELocalizationLock(void) {
++    static NSObject *lock;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{ lock = [NSObject new]; });
++    return lock;
++}
++
+ void YTKACEResetLocalizationCache(void) {
+-    YTKACEActiveStrings = nil;
+-    YTKACEActiveLanguage = nil;
++    @synchronized (YTKACELocalizationLock()) {
++        YTKACEActiveStrings = nil;
++        YTKACEActiveLanguage = nil;
++    }
+ }
+ 
+ NSString *YTKACELocalized(NSString *key) {
+     if (key.length == 0) return key;
+     NSString *language = YTKACEPreferredLanguage();
+-    if (![language isEqualToString:YTKACEActiveLanguage]) {
+-        YTKACEActiveLanguage = language;
+-        YTKACEActiveStrings = YTKACEStringsForLanguage(language);
++    NSDictionary<NSString *, NSString *> *strings = nil;
++    @synchronized (YTKACELocalizationLock()) {
++        if (![language isEqualToString:YTKACEActiveLanguage]) {
++            YTKACEActiveLanguage = language;
++            YTKACEActiveStrings = YTKACEStringsForLanguage(language);
++        }
++        strings = YTKACEActiveStrings;
+     }
+-    NSString *value = YTKACEActiveStrings[key];
++    NSString *value = strings[key];
+     return value.length != 0 ? value : key;
+ }
+ 
+diff --git a/Tweak/Settings/NativeSettingsEntry.mm b/Tweak/Settings/NativeSettingsEntry.mm
+index 1084d04..c97f8ac 100644
+--- a/Tweak/Settings/NativeSettingsEntry.mm
++++ b/Tweak/Settings/NativeSettingsEntry.mm
+@@ -71,7 +71,7 @@
+     Class groupClass = NSClassFromString(@"YTSettingsGroupData");
+     SEL initializer = NSSelectorFromString(@"initWithGroupType:");
+     if (groupClass == Nil || ![groupClass instancesRespondToSelector:initializer]) return groups;
+-    id group = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(
++    id group = YTKACE_INIT_FN(id, NSUInteger)(
+         [groupClass alloc], initializer, YTKACENativeSettingsGroup);
+     if (group == nil) return groups;
+     NSMutableArray *updated = [groups mutableCopy] ?: [NSMutableArray array];
+@@ -332,19 +332,21 @@ static id YTKACENativeSettingsItem(NSString *title,
+     NSString *(^detail)(void) = builder == nil
+         ? (NSString *(^)(void))nil
+         : ^NSString *{ return @"›"; };
++    __weak id weakSettings = settingsController;
+     BOOL (^select)(id, NSUInteger) = builder == nil
+         ? (BOOL (^)(id, NSUInteger))nil
+         : ^BOOL(__unused id cell, __unused NSUInteger index) {
++            id target = weakSettings;
+             UIViewController *controller = builder();
+-            if (controller == nil) return NO;
++            if (controller == nil || target == nil) return NO;
+             SEL push = NSSelectorFromString(@"pushViewController:");
+-            if ([settingsController respondsToSelector:push]) {
+-                ((void (*)(id, SEL, id))objc_msgSend)(settingsController, push, controller);
++            if ([target respondsToSelector:push]) {
++                ((void (*)(id, SEL, id))objc_msgSend)(target, push, controller);
+                 return YES;
+             }
+             UINavigationController *navigation =
+-                [settingsController isKindOfClass:UIViewController.class]
+-                    ? ((UIViewController *)settingsController).navigationController : nil;
++                [target isKindOfClass:UIViewController.class]
++                    ? ((UIViewController *)target).navigationController : nil;
+             [navigation pushViewController:controller animated:YES];
+             return navigation != nil;
+         };
+diff --git a/Tweak/UI/OverlayButtonHost.mm b/Tweak/UI/OverlayButtonHost.mm
+index 277a554..eebcb52 100644
+--- a/Tweak/UI/OverlayButtonHost.mm
++++ b/Tweak/UI/OverlayButtonHost.mm
+@@ -1511,7 +1511,7 @@ id YTKACEMakeSheet(NSString *title, NSString *subtitle) {
+         @"initWithSheetStyle:headerTitle:headerSubtitle:shouldDisableLogging:delegate:parentResponder:");
+     id sheet = nil;
+     if ([sheetClass instancesRespondToSelector:init]) {
+-        sheet = ((id (*)(id, SEL, NSInteger, id, id, BOOL, id, id))objc_msgSend)(
++        sheet = YTKACE_INIT_FN(id, NSInteger, id, id, BOOL, id, id)(
+             [sheetClass alloc], init, 2, title, subtitle, NO, nil, nil);
+     } else {
+         SEL makeSheet = NSSelectorFromString(@"sheetControllerWithMessage:subMessage:delegate:parentResponder:");
+diff --git a/Vendor/DuoKit/DuoDeskPosture.m b/Vendor/DuoKit/DuoDeskPosture.m
+index 6e6c992..3960597 100644
+--- a/Vendor/DuoKit/DuoDeskPosture.m
++++ b/Vendor/DuoKit/DuoDeskPosture.m
+@@ -58,8 +58,9 @@ void DUOObserveHinge(UIView *view) {
+         [strongView setNeedsLayout];
+         [strongView.superview setNeedsLayout];
+     };
+-    id hinge = ((id (*)(id, SEL, id))objc_msgSend)([hingeClass alloc],
+-                                                  NSSelectorFromString(@"initWithUpdateHandler:"), handler);
++    typedef id (*DUOInitBlockFn)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
++    id hinge = ((DUOInitBlockFn)objc_msgSend)([hingeClass alloc],
++                                              NSSelectorFromString(@"initWithUpdateHandler:"), handler);
+     if (hinge == nil) return;
+     [view addInteraction:hinge];
+     objc_setAssociatedObject(view, DUOHingeKey, hinge, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+diff --git a/Vendor/DuoKit/DuoMirroredTabBar.m b/Vendor/DuoKit/DuoMirroredTabBar.m
+index aba1b8e..4b21b51 100644
+--- a/Vendor/DuoKit/DuoMirroredTabBar.m
++++ b/Vendor/DuoKit/DuoMirroredTabBar.m
+@@ -69,7 +69,12 @@ + (instancetype)tabWithTitle:(NSString *)title image:(UIImage *)image selectedIm
+ // container around the tabs must pass touches through too, or it swallows taps
+ // on other vertical bar buttons.
+ static UIView *DUOPassThroughHitTest(UIView *self, SEL _cmd, CGPoint point, UIEvent *event) {
+-    struct objc_super parent = { self, class_getSuperclass(object_getClass(self)) };
++    Class cls = object_getClass(self);
++    while (cls != Nil && ![NSStringFromClass(cls) hasPrefix:@"DUOPassThrough_"]) {
++        cls = class_getSuperclass(cls);
++    }
++    Class targetSuper = cls != Nil ? class_getSuperclass(cls) : class_getSuperclass(object_getClass(self));
++    struct objc_super parent = { self, targetSuper };
+     UIView *hit = ((UIView *(*)(struct objc_super *, SEL, CGPoint, UIEvent *))objc_msgSendSuper)(
+         &parent, _cmd, point, event);
+     for (UIView *view = hit; view != nil && view != self; view = view.superview) {
+@@ -84,10 +89,13 @@ + (instancetype)tabWithTitle:(NSString *)title image:(UIImage *)image selectedIm
+ }
+ 
+ static void DUOMakePassThrough(UIView *view) {
+-    NSString *name = [@"DUOPassThrough_" stringByAppendingString:NSStringFromClass(view.class)];
++    if (view == nil) return;
++    Class currentClass = object_getClass(view);
++    if ([NSStringFromClass(currentClass) hasPrefix:@"DUOPassThrough_"]) return;
++    NSString *name = [@"DUOPassThrough_" stringByAppendingString:NSStringFromClass(currentClass)];
+     Class subclass = NSClassFromString(name);
+     if (subclass == Nil) {
+-        subclass = objc_allocateClassPair(view.class, name.UTF8String, 0);
++        subclass = objc_allocateClassPair(currentClass, name.UTF8String, 0);
+         Method method = class_getInstanceMethod(UIView.class, @selector(hitTest:withEvent:));
+         class_addMethod(subclass, @selector(hitTest:withEvent:), (IMP)DUOPassThroughHitTest,
+                         method_getTypeEncoding(method));
