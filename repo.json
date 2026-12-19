@@ -1,8 +1,9 @@
 {
-  "name": "Spectre iOS Repo",
+  "name": "Spectre & YTKACE Repo",
   "identifier": "com.ghostgram.sideload.repo",
-  "subtitle": "Personal Spectre iOS builds",
-  "description": "Auto-updated Spectre iOS builds (permanent Bundle ID com.ghostgram.app for seamless in-place updates).",
+  "sourceURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/repo.json",
+  "subtitle": "Personal iOS sideload builds (GBox / AltStore / SideStore / Feather)",
+  "description": "Auto-updated personal iOS builds: Spectre (Telegram) & YTKACE (YouTube).",
   "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/.github/assets/spectre/repo-icon.png",
   "website": "https://github.com/u4100354-gif/ghostgram",
   "apps": [
@@ -16,7 +17,7 @@
       "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/.github/assets/spectre/repo-icon.png",
       "tintColor": "9C5BB5",
       "version": "13.5.3743",
-      "versionDate": "2026-12-18",
+      "versionDate": "2026-12-18T12:31:35Z",
       "versionDescription": "Полный ребрендинг **Spectre** + фикс автопрокрутки чата (Telegram 13.5, build 3743):\n\n- **Фикс автопрокрутки чата и клавиатуры (`CoreList`):** новые сообщения больше не прячутся за полем ввода/клавиатурой и не вызывают лишнюю стрелку `↓`, а закрытие клавиатуры не оставляет пустой зазор под последним сообщением (при чтении старых сообщений вверх прокрутка не сбивается).\n- **Полный ребрендинг Spectre:** новое название и иконка, обновлённые строки интерфейса, новый бейдж Dynamic Island (`SPECTRE`), вырезаны сторонние ссылки Ghostgram (`@ghostgrama/chat/forum`, `gconnect.cc`) и GCONNECT-значки.\n- **5 иконок на выбор без Premium** (*Настройки → Оформление → Иконка приложения*): **Spectre**, **AMOLED**, **Neon**, **Glass**, **Chrome**.\n- **Бесшовное обновление поверх:** сохранён постоянный Bundle ID `com.ghostgram.app` (обновляется поверх без перелогина и потери настроек).",
       "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/spectre-13.5-b3743/Spectre.ipa",
       "size": 98633004,
@@ -24,7 +25,7 @@
         {
           "version": "13.5.3743",
           "buildVersion": "3743",
-          "date": "2026-12-18",
+          "date": "2026-12-18T12:31:35Z",
           "localizedDescription": "Полный ребрендинг **Spectre** + фикс автопрокрутки чата (Telegram 13.5, build 3743):\n\n- **Фикс автопрокрутки чата и клавиатуры (`CoreList`):** новые сообщения больше не прячутся за полем ввода/клавиатурой и не вызывают лишнюю стрелку `↓`, а закрытие клавиатуры не оставляет пустой зазор под последним сообщением (при чтении старых сообщений вверх прокрутка не сбивается).\n- **Полный ребрендинг Spectre:** новое название и иконка, обновлённые строки интерфейса, новый бейдж Dynamic Island (`SPECTRE`), вырезаны сторонние ссылки Ghostgram (`@ghostgrama/chat/forum`, `gconnect.cc`) и GCONNECT-значки.\n- **5 иконок на выбор без Premium** (*Настройки → Оформление → Иконка приложения*): **Spectre**, **AMOLED**, **Neon**, **Glass**, **Chrome**.\n- **Бесшовное обновление поверх:** сохранён постоянный Bundle ID `com.ghostgram.app` (обновляется поверх без перелогина и потери настроек).",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/spectre-13.5-b3743/Spectre.ipa",
           "size": 98633004,
@@ -33,7 +34,7 @@
         {
           "version": "13.5.3742",
           "buildVersion": "3742",
-          "date": "2026-12-17",
+          "date": "2026-12-17T10:40:33Z",
           "localizedDescription": "### Что нового в b3742\n- **Глубокая энергооптимизация в фоне:** отключён 0.5-секундный таймер памяти в релизе, заморожена фоновая докачка дыр/сторис (`managedServiceViews`) и медиа-воркеры (просыпаются только на 1–4с под медиа-уведомления), выключены GCONNECT-значки по умолчанию и фоновая запись AntiDelete в замьюченных каналах.\n- **Импульсный Эко-режим (< 10% или Режим энергосбережения iOS):** уведомления не отключаются — сеть спит 90 сек и коротким импульсом (6 сек) забирает сообщения.\n- **Кружки и медиа при зажатии уведомления (Haptic Touch):** встроенное видео кружков со звуком (`.mp4`), прослушивание голосовых (Opus → `.m4a`), стикеры (WebP/TGS) и GIF (лимит 8 МБ, спойлеры и одноразовые скрыты).\n- **Строгий фильтр замьюченных каналов/чатов:** пропускает только `@упоминания` и прямые ответы тебе.\n- **Простые обновления поверх в iApps Store:** очищены все вложенные `_CodeSignature` и `ph.telegra.Telegraph.*` ID во всех 7 фреймворках; добавлен ручной экран **Настройки → Ghostgram → Ещё → Обновление клиента** (0% фоновых проверок) + автообновляемый `repo.json`.",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3742/Ghostgram.ipa",
           "size": 96369624,
@@ -42,7 +43,7 @@
         {
           "version": "13.5.3741",
           "buildVersion": "3741",
-          "date": "2026-12-14",
+          "date": "2026-12-14T10:26:49Z",
           "localizedDescription": "Ghostgram 13.5 (build 3741, version 13.5.3741):\n- Оптимизация автономности: 60-сек тихий буфер вместо 1-сек петли, корректная деактивация AVAudioSession, починена пауза keep-alive при Режиме энергосбережения + заряд ≤ 15%, убраны лишние пробуждения Postbox при пустой шторке уведомлений.\n- Исправлены свайпы в списке чатов: отключён свайп между вкладками таббара + добавлен тумблер «Отключить свайп между папками» (Настройки → Ghostgram → Внешний вид → Список чатов).\n- Полный экспорт/импорт всех настроек Ghostgram и Telegram (язык, тема, уведомления, медиа, чаты, опционально прокси, шрифты/фоны) в Настройки → Ghostgram → Ещё → Настройки Ghostgram.\n- Постоянный Bundle ID com.ghostgram.app и автоинкремент версии 13.5.3741 для обновлений поверх в iApps Store без удаления и потери данных.",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3741/Ghostgram.ipa",
           "size": 97838329,
@@ -51,7 +52,7 @@
         {
           "version": "13.5.3740",
           "buildVersion": "3740",
-          "date": "2026-12-13",
+          "date": "2026-12-13T09:37:23Z",
           "localizedDescription": "Automatically removes delivered iOS notifications in Notification Center as soon as messages are read on PC / another device (via Postbox combinedReadState + renderedTotalUnreadCount + appliedIncomingReadMessages).",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3740/Ghostgram.ipa",
           "size": 99085912,
@@ -60,7 +61,7 @@
         {
           "version": "13.5.3739",
           "buildVersion": "3739",
-          "date": "2026-12-13",
+          "date": "2026-12-13T07:10:19Z",
           "localizedDescription": "Fixed background notification privacy bug (isPasscodeLocked instead of isCurrentlyLocked, which was always true in background and hid sender/text/avatar behind 'Новое сообщение').",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3739/Ghostgram.ipa",
           "size": 99080429,
@@ -69,7 +70,7 @@
         {
           "version": "13.5.3738",
           "buildVersion": "3738",
-          "date": "2026-12-13",
+          "date": "2026-12-13T05:20:07Z",
           "localizedDescription": "Built locally on Apple M1 (Xcode 27.2). Includes:\n- Communication Notification avatars (INSendMessageIntent + INPerson + INImage from mediaBox with colored initials fallback)\n- Lock-screen Quick Reply (native r/gr/c/t categories)\n- Auto-clear read notifications (native ClearNotificationsManager ID format)\n- Live app icon badge count\n- Photo preview attachments (UNNotificationAttachment)\n- Smart media/caption/duration/forum-topic formatting + Reaction notifications\n- Anti-spam sound cooldown (3s per chat)\n- Passcode lock privacy + Multi-account support\n- Resilient silent audio keep-alive (auto-recovers after calls/YouTube/Siri, pauses on Low Power Mode <=15%)\n- All APNs registrations blocked in sideload fallback mode (no duplicate 'У вас новое сообщение'), PlugIns stripped, Game Mode disabled in final Info.plist.",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3738/Ghostgram.ipa",
           "size": 99080379,
@@ -78,7 +79,7 @@
         {
           "version": "13.5.3737.2",
           "buildVersion": "3737.2",
-          "date": "2026-12-12",
+          "date": "2026-12-12T11:27:09Z",
           "localizedDescription": "Includes: App Group sideload fallback, AorusGram-style background keep-alive & decrypted local notifications, GGSideloadNoApns.framework (no duplicate 'У вас новое сообщение'), PlugIns stripped, and Info.plist patched with LSSupportsGameMode=false, GCSupportsGameMode=false, LSApplicationCategoryType=public.app-category.social-networking.",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3737.2/Ghostgram.ipa",
           "size": 97857790,
@@ -87,7 +88,7 @@
         {
           "version": "13.5.3737.1",
           "buildVersion": "3737.1",
-          "date": "2026-12-12",
+          "date": "2026-12-12T11:21:39Z",
           "localizedDescription": "Fast-patched Ghostgram 13.5 (b3737) with GGSideloadNoApns.framework injected and PlugIns stripped: blocks all APNs registrations in sideload mode so only decrypted local notifications (with sender & message text) appear, with zero duplicate 'У вас новое сообщение' alerts.",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3737.1/Ghostgram.ipa",
           "size": 97857728,
@@ -96,7 +97,7 @@
         {
           "version": "13.5.3737",
           "buildVersion": "3737",
-          "date": "2026-12-12",
+          "date": "2026-12-12T07:54:51Z",
           "localizedDescription": "Sideload IPA build of Ghostgram 13.5 (build 3737) for GBox / iApps Store / ESign. Includes App Group fallback, Game Mode disabled, and AorusGram-style background keep-alive + decrypted local notifications.",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3737/Ghostgram.ipa",
           "size": 99003073,
@@ -105,11 +106,55 @@
         {
           "version": "13.5.3735.1",
           "buildVersion": "3735.1",
-          "date": "2026-12-12",
+          "date": "2026-12-12T05:07:33Z",
           "localizedDescription": "Patched Info.plist (LSSupportsGameMode=false, GCSupportsGameMode=false, LSApplicationCategoryType=public.app-category.social-networking) to disable iOS Game Mode / Apple Games overlay on sideloaded builds.",
           "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3735.1/Ghostgram.ipa",
           "size": 99058597,
           "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3735",
+          "buildVersion": "3735",
+          "date": "2026-12-11T14:18:59Z",
+          "localizedDescription": "Sideload IPA build of Ghostgram 13.5 (build 3735) for GBox / TrollStore / AltStore / SideStore. Includes App Group fallback for sideloading without App Group entitlements.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3735/Ghostgram.ipa",
+          "size": 98996748,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "13.5.3734",
+          "buildVersion": "3734",
+          "date": "2026-12-11T07:04:29Z",
+          "localizedDescription": "Sideload IPA build of Ghostgram 13.5 (build 3734) for GBox / TrollStore / AltStore / SideStore.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ghostgram-13.5-b3734/Ghostgram.ipa",
+          "size": 98995864,
+          "minOSVersion": "15.0"
+        }
+      ]
+    },
+    {
+      "name": "YTKACE",
+      "bundleIdentifier": "com.google.ios.youtube",
+      "bundleID": "com.google.ios.youtube",
+      "developerName": "itzzace / Personal Build",
+      "subtitle": "YouTube + YTKACE (без рекламы, скачивание, SponsorBlock, Liquid Glass, без Game Mode)",
+      "localizedDescription": "Свежая сборка **YTKACE** из последних коммитов `itzzace/ytkace` (`main`, коммит `d26beba` — +21 коммит после v1.2.2) на базе актуального **YouTube 21.50.4** (iOS 17+), адаптированная под **GBox**:\n\n- **Отключён Game Mode / Apple Games:** выставлены `LSSupportsGameMode = false`, `GCSupportsGameMode = false` и категория `public.app-category.video` — iOS не распознаёт приложение как игру.\n- **Сохранено Safari-расширение `OpenInYTKACE`:** открывает ссылки YouTube из Safari прямо в приложении (включается в *Настройки → Приложения → Safari → Расширения → Open in YTKACE*).\n- **Чистая подпись под GBox:** вырезаны 5 нерабочих стоковых расширений Google (`Intents`, `WidgetKit`, `Notification*`, `Share`) и `AppMigrationExtension`, удалены все `_CodeSignature` и старые подписи Mach-O для чистой переподписи одним сертификатом.\n- **Новое в YTKACE (+21 коммит после v1.2.2):** вкладка Experiments, скрытие «Get Premium» на вкладке «Вы», скрытие списка каналов в Подписках, фикс скачков ленты от рекламы, фикс смены иконки при другом Bundle ID, свайп Shorts с открытыми комментариями, фиксы Liquid Glass и меню качества.",
+      "iconURL": "https://raw.githubusercontent.com/u4100354-gif/ghostgram/main/.github/assets/ytkace/repo-icon.png",
+      "tintColor": "BF0013",
+      "version": "21.50.4",
+      "versionDate": "2026-12-19T10:23:08Z",
+      "versionDescription": "Свежая сборка **YTKACE** из последних коммитов `itzzace/ytkace` (`main`, коммит `d26beba` — +21 коммит после v1.2.2) на базе актуального **YouTube 21.50.4** (iOS 17+), адаптированная под **GBox**:\n\n- **Отключён Game Mode / Apple Games:** выставлены `LSSupportsGameMode = false`, `GCSupportsGameMode = false` и категория `public.app-category.video` — iOS не распознаёт приложение как игру.\n- **Сохранено Safari-расширение `OpenInYTKACE`:** открывает ссылки YouTube из Safari прямо в приложении (включается в *Настройки → Приложения → Safari → Расширения → Open in YTKACE*).\n- **Чистая подпись под GBox:** вырезаны 5 нерабочих стоковых расширений Google (`Intents`, `WidgetKit`, `Notification*`, `Share`) и `AppMigrationExtension`, удалены все `_CodeSignature` и старые подписи Mach-O для чистой переподписи одним сертификатом.\n- **Новое в YTKACE (+21 коммит после v1.2.2):** вкладка Experiments, скрытие «Get Premium» на вкладке «Вы», скрытие списка каналов в Подписках, фикс скачков ленты от рекламы, фикс смены иконки при другом Bundle ID, свайп Shorts с открытыми комментариями, фиксы Liquid Glass и меню качества.",
+      "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ytkace-1.2.2.21-yt21.50.4/YTKACE_1.2.2.21_YouTube_21.50.4.ipa",
+      "size": 137918559,
+      "versions": [
+        {
+          "version": "21.50.4",
+          "buildVersion": "1.2.2.21",
+          "date": "2026-12-19T10:23:08Z",
+          "localizedDescription": "Свежая сборка **YTKACE** из последних коммитов `itzzace/ytkace` (`main`, коммит `d26beba` — +21 коммит после v1.2.2) на базе актуального **YouTube 21.50.4** (iOS 17+), адаптированная под **GBox**:\n\n- **Отключён Game Mode / Apple Games:** выставлены `LSSupportsGameMode = false`, `GCSupportsGameMode = false` и категория `public.app-category.video` — iOS не распознаёт приложение как игру.\n- **Сохранено Safari-расширение `OpenInYTKACE`:** открывает ссылки YouTube из Safari прямо в приложении (включается в *Настройки → Приложения → Safari → Расширения → Open in YTKACE*).\n- **Чистая подпись под GBox:** вырезаны 5 нерабочих стоковых расширений Google (`Intents`, `WidgetKit`, `Notification*`, `Share`) и `AppMigrationExtension`, удалены все `_CodeSignature` и старые подписи Mach-O для чистой переподписи одним сертификатом.\n- **Новое в YTKACE (+21 коммит после v1.2.2):** вкладка Experiments, скрытие «Get Premium» на вкладке «Вы», скрытие списка каналов в Подписках, фикс скачков ленты от рекламы, фикс смены иконки при другом Bundle ID, свайп Shorts с открытыми комментариями, фиксы Liquid Glass и меню качества.",
+          "downloadURL": "https://github.com/u4100354-gif/ghostgram/releases/download/ytkace-1.2.2.21-yt21.50.4/YTKACE_1.2.2.21_YouTube_21.50.4.ipa",
+          "size": 137918559,
+          "minOSVersion": "17.0"
         }
       ]
     }
