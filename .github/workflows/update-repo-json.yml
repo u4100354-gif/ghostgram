@@ -31,17 +31,19 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           token = os.environ["GH_TOKEN"]
           req = urllib.request.Request(
-              f"https://api.github.com/repos/{repo}/releases?per_page=10",
+              f"https://api.github.com/repos/{repo}/releases?per_page=30",
               headers={
                   "Accept": "application/vnd.github+json",
                   "Authorization": f"Bearer {token}",
-                  "User-Agent": "ghostgram-repo-updater",
+                  "User-Agent": "spectre-repo-updater",
               },
           )
           with urllib.request.urlopen(req) as resp:
               releases = json.loads(resp.read().decode("utf-8"))
 
-          versions = []
+          spectre_versions = []
+          ytkace_versions = []
+
           for rel in releases:
               if rel.get("draft"):
                   continue
@@ -49,62 +51,106 @@ jobs:
               if not ipa:
                   continue
               tag = rel.get("tag_name", "")
-              m = re.search(r"(?:spectre|ghostgram)-([0-9.]+)-b([0-9.]+)", tag)
-              if m:
-                  app_ver, build_ver = m.group(1), m.group(2)
+              pub_iso = (rel.get("published_at") or rel.get("created_at") or "").strip()
+              pub_date = pub_iso.split("T")[0] if pub_iso else ""
+              desc = (rel.get("body") or tag).strip()
+
+              yt_m = re.match(r"ytkace-([0-9.]+)-yt([0-9.]+)", tag)
+              if yt_m:
+                  tweak_ver, yt_ver = yt_m.group(1), yt_m.group(2)
+                  ytkace_versions.append({
+                      "version": yt_ver,
+                      "buildVersion": tweak_ver,
+                      "date": pub_iso or pub_date,
+                      "localizedDescription": desc,
+                      "downloadURL": ipa["browser_download_url"],
+                      "size": ipa["size"],
+                      "minOSVersion": "17.0",
+                  })
+                  continue
+
+              sp_m = re.search(r"(?:spectre|ghostgram)-([0-9.]+)-b([0-9.]+)", tag)
+              if sp_m:
+                  app_ver, build_ver = sp_m.group(1), sp_m.group(2)
                   full_ver = f"{app_ver}.{build_ver}"
               else:
                   full_ver = tag.lstrip("v")
                   build_ver = full_ver
-              pub_date = (rel.get("published_at") or rel.get("created_at") or "").split("T")[0]
-              versions.append({
+              spectre_versions.append({
                   "version": full_ver,
                   "buildVersion": build_ver,
-                  "date": pub_date,
-                  "localizedDescription": (rel.get("body") or f"Spectre {tag}").strip(),
+                  "date": pub_iso or pub_date,
+                  "localizedDescription": desc,
                   "downloadURL": ipa["browser_download_url"],
                   "size": ipa["size"],
                   "minOSVersion": "15.0",
               })
 
-          if not versions:
+          apps = []
+          spectre_icon = f"https://raw.githubusercontent.com/{repo}/main/.github/assets/spectre/repo-icon.png"
+          ytkace_icon = f"https://raw.githubusercontent.com/{repo}/main/.github/assets/ytkace/repo-icon.png"
+
+          if spectre_versions:
+              latest = spectre_versions[0]
+              apps.append({
+                  "name": "Spectre",
+                  "bundleIdentifier": "com.ghostgram.app",
+                  "bundleID": "com.ghostgram.app",
+                  "developerName": "Spectre",
+                  "subtitle": "Private dark-aesthetic Telegram client for iOS",
+                  "localizedDescription": latest["localizedDescription"],
+                  "iconURL": spectre_icon,
+                  "tintColor": "9C5BB5",
+                  "version": latest["version"],
+                  "versionDate": latest["date"],
+                  "versionDescription": latest["localizedDescription"],
+                  "downloadURL": latest["downloadURL"],
+                  "size": latest["size"],
+                  "versions": spectre_versions,
+              })
+
+          if ytkace_versions:
+              latest = ytkace_versions[0]
+              apps.append({
+                  "name": "YTKACE",
+                  "bundleIdentifier": "com.google.ios.youtube",
+                  "bundleID": "com.google.ios.youtube",
+                  "developerName": "itzzace / Personal Build",
+                  "subtitle": "YouTube + YTKACE (без рекламы, скачивание, SponsorBlock, Liquid Glass, без Game Mode)",
+                  "localizedDescription": latest["localizedDescription"],
+                  "iconURL": ytkace_icon,
+                  "tintColor": "BF0013",
+                  "version": latest["version"],
+                  "versionDate": latest["date"],
+                  "versionDescription": latest["localizedDescription"],
+                  "downloadURL": latest["downloadURL"],
+                  "size": latest["size"],
+                  "versions": ytkace_versions,
+              })
+
+          if not apps:
               print("No releases with .ipa assets found; skipping repo.json update.")
               raise SystemExit(0)
 
-          latest = versions[0]
-          icon_url = f"https://raw.githubusercontent.com/{repo}/main/.github/assets/spectre/repo-icon.png"
           repo_data = {
-              "name": "Spectre iOS Repo",
+              "name": "Spectre & YTKACE Repo",
               "identifier": "com.ghostgram.sideload.repo",
-              "subtitle": "Personal Spectre iOS builds",
-              "description": "Auto-updated Spectre iOS builds (permanent Bundle ID com.ghostgram.app for seamless in-place updates).",
-              "iconURL": icon_url,
+              "sourceURL": f"https://raw.githubusercontent.com/{repo}/main/repo.json",
+              "subtitle": "Personal iOS sideload builds (GBox / AltStore / SideStore / Feather)",
+              "description": "Auto-updated personal iOS builds: Spectre (Telegram) & YTKACE (YouTube).",
+              "iconURL": spectre_icon,
               "website": f"https://github.com/{repo}",
-              "apps": [
-                  {
-                      "name": "Spectre",
-                      "bundleIdentifier": "com.ghostgram.app",
-                      "bundleID": "com.ghostgram.app",
-                      "developerName": "Spectre",
-                      "subtitle": "Private dark-aesthetic Telegram client for iOS",
-                      "localizedDescription": latest["localizedDescription"],
-                      "iconURL": icon_url,
-                      "tintColor": "9C5BB5",
-                      "version": latest["version"],
-                      "versionDate": latest["date"],
-                      "versionDescription": latest["localizedDescription"],
-                      "downloadURL": latest["downloadURL"],
-                      "size": latest["size"],
-                      "versions": versions,
-                  }
-              ],
+              "apps": apps,
               "news": [],
           }
 
           with open("repo.json", "w", encoding="utf-8") as f:
               json.dump(repo_data, f, indent=2, ensure_ascii=False)
               f.write("\n")
-          print(f"Updated repo.json with {len(versions)} versions (latest: {latest['version']}).")
+          print(
+              f"Updated repo.json with {len(apps)} app(s): "
+              f"Spectre ({len(spectre_versions)} builds), YTKACE ({len(ytkace_versions)} builds)."
+          )
           PY
 
       - name: Commit and push repo.json
